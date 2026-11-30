@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from job_search import collect_jobs as jobs, dashboard_store
 from tests.test_collect_jobs import posting
+from tests.test_fit_hermes import write_hermes_session
 from tests.test_job_fit import assessment, criterion
 
 
@@ -388,6 +389,24 @@ class FitWorkTests(unittest.TestCase):
             self.refresh([1], interrupted)
         self.refresh([1], lambda *_: self.fail("completed attempt resubmitted"), group="recovered")
         self.assertEqual(jobs.get_posts(self.path, [1])[0]["fit_review"]["score"], 100)
+
+    def test_restart_recovers_session_before_final_receipt_without_resubmission(self):
+        class WorkerStopped(BaseException):
+            pass
+
+        def interrupted(attempt, profile, docs):
+            directory = Path(str(self.path) + ".fit-runs")
+            self.fit.fit_hermes.atomic_json(directory / (attempt + ".submitted"), {"session_id": attempt})
+            write_hermes_session(directory / attempt / "state.db", attempt, response(attempt, profile, docs)["entries"])
+            raise WorkerStopped()
+
+        with self.assertRaises(WorkerStopped):
+            self.refresh([1], interrupted)
+        self.refresh([1], lambda *_: self.fail("persisted reply was resubmitted"), group="restart")
+        self.assertEqual(self.saved, [(1, "done", "평가 완료")])
+        self.assertEqual(jobs.get_posts(self.path, [1])[0]["fit_review"]["score"], 100)
+        usage, = self.fit.usage(self.path, ["restart-1"])
+        self.assertEqual((usage["calls"], usage["input_tokens"], usage["output_tokens"]), (1, 20, 40))
 
     def test_profile_record_with_verified_jd_can_replace_hold(self):
         self.fit.migrate(self.path, self.state, profile=self.profile)
