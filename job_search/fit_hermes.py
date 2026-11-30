@@ -126,12 +126,18 @@ def private_receipt(result, profile, doc):
     return receipt
 
 
+def _session_db_path(directory, attempt):
+    return directory / attempt / "state.db"
+
+
 def recover(directory, attempt):
     result = directory / (attempt + ".json")
     if result.exists():
         return json.loads(result.read_text())
-    session_db = directory / (attempt + ".sqlite")
-    if session_db.exists():
+    session_db = _session_db_path(directory, attempt)
+    if not session_db.is_file():
+        session_db = directory / (attempt + ".sqlite")
+    if session_db.is_file():
         with closing(sqlite3.connect(session_db.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             try:
@@ -172,7 +178,11 @@ def main():
     if private:
         profile, docs = json.loads(message)
         message = prompt(profile, docs)
-    session = None if private else SessionDB(directory / (attempt + ".sqlite"))
+        session = None
+    else:
+        session_db = _session_db_path(directory, attempt)
+        session_db.parent.mkdir(mode=0o700, exist_ok=True)
+        session = SessionDB(session_db)
     agent = AIAgent(
         model=model,
         **{k: runtime.get(k) for k in ("provider", "api_key", "base_url", "api_mode", "request_overrides")},

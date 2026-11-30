@@ -1,7 +1,7 @@
 {
   "collect_jobs.py": "f7081fd97f656d85096c1b503757f465c5b2f635814a323e53a68e55cb31db4b",
   "fit_digest.py": "a578b3b0ea3ba92f18a464c0d68f82dc9bf01bdf21a24abddaf3e025ce85775b",
-  "fit_hermes.py": "e3e7554068b3ef2f08a5a2ed18505922717a692538ea504e4be9fbe3596f0bb2",
+  "fit_hermes.py": "5fdf1e6f0afad395e2f86c48aefecb0c0b4685c59f5f5657c77626df2e79d4ab",
   "fit_work.py": "8b256bfa6d32ca37b0c50aaf1ccc292038778778a0d958f491a1653ccde24f25",
   "hermes_collect.py.tpl": "03da9921543a04615b1634cc2b0a0791e7772726ecb6d9335139125d89d5c4c7",
   "hermes_job_prompt.txt.tpl": "cb93b25bb7c630e2c497506c0adab5a0f0098574a89cd4828a5216abd6cc2026",
