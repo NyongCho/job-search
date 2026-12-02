@@ -108,14 +108,14 @@ def run_adapter(adapter, args, *, payload, lock_fds=(), stdout=subprocess.DEVNUL
     )
 
 
-def run(attempt, profile, docs, directory, lock_fds):
+def run(attempt, profile, docs, directory, lock_fds, *, timeout=None):
     args = [str(directory), attempt]
     if any(doc.get("answer_facts") for doc in docs):
         args.append("--private")
         payload = json.dumps([profile, docs], ensure_ascii=False)
     else:
         payload = prompt(profile, docs)
-    run_adapter(Path(__file__).resolve(), args, payload=payload, lock_fds=lock_fds)
+    run_adapter(Path(__file__).resolve(), args, payload=payload, lock_fds=lock_fds, timeout=timeout)
 
 
 def private_receipt(result, profile, doc):

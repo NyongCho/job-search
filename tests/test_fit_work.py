@@ -1,4 +1,5 @@
 import json
+import signal
 import sqlite3
 import tempfile
 import threading
@@ -979,6 +980,84 @@ class FitWorkTests(unittest.TestCase):
                 self.fit.scheduled_review(self.path, self.state, execution, profile=self.profile, runner=run)
         self.assertEqual(called[:101], list(range(1, 102)))
         self.assertEqual(jobs.get_posts(self.path, [101])[0]["fit_review"]["score"], 100)
+
+    def test_scheduled_budget_publishes_completed_jobs_and_leaves_unstarted_jobs_first(self):
+        now = [time.monotonic()]
+        deadline = now[0] + 900
+        calls = []
+
+        def evaluate(attempt, profile, docs):
+            calls.append([d["id"] for d in docs])
+            now[0] = deadline - 250  # Enough time to publish, too little for a new model batch.
+            return response(attempt, profile, docs)
+
+        with patch.dict("os.environ", {"FIT_BATCH_SIZE": "2", "FIT_CONCURRENCY": "1"}), \
+                patch("time.monotonic", side_effect=lambda: now[0]):
+            digest = self.fit.scheduled_review(self.path, self.state, "first", profile=self.profile,
+                                               runner=evaluate, deadline=deadline)
+            self.assertEqual(calls, [[1, 2]])
+            self.assertEqual(self.fit.scheduled_review(self.path, self.state, "first", profile=self.profile,
+                                                      runner=evaluate, deadline=deadline), digest)
+        self.assertNotEqual(digest, "[SILENT]")
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fit_attempts").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT digest FROM outbox WHERE id='first'").fetchone()[0], digest)
+            self.assertEqual(db.execute("SELECT post_id FROM fit_delivery WHERE attempted_at IS NULL ORDER BY post_id"
+                                        ).fetchall(), [(3,), (4,), (5,)])
+            self.assertEqual(db.execute("SELECT count(*) FROM metadata WHERE key='poster_schedule:first'").fetchone()[0], 0)
+        self.fit.scheduled_review(self.path, self.state, "second", profile=self.profile, runner=evaluate)
+        self.assertEqual([i for batch in calls for i in batch], [1, 2, 3, 4, 5])
+
+    def test_slow_official_read_stops_at_the_verification_deadline(self):
+        doc = {"id": 5, "source": "greenhouse", "source_job_id": "91", "title": "회사｜엔지니어",
+               "url": "https://job-boards.greenhouse.io/firm/jobs/91"}
+
+        def slow_read(*args, **kwargs):
+            self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+            # Trigger the exact alarm handler a slow socket read would receive.
+            signal.getsignal(signal.SIGALRM)(signal.SIGALRM, None)
+
+        with patch("job_search.job_sources.fetch_posting", side_effect=slow_read) as check:
+            self.assertEqual(self.fit.verify_openings([doc], deadline=time.monotonic() + 30), {})
+            check.assert_called_once()
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+
+    def test_busy_scheduled_slot_preserves_cached_digest_without_reserving_another_attempt(self):
+        self.refresh([2])
+        directory = Path(str(self.path.resolve()) + ".fit-runs")
+        with self.fit._slot(directory, 1):
+            digest = self.fit.scheduled_review(self.path, self.state, "busy", ids=[1, 2],
+                                               profile=self.profile, runner=lambda *_: self.fail("busy slot"),
+                                               deadline=time.monotonic() + 1000)
+        self.assertNotEqual(digest, "[SILENT]")
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fit_attempts").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT attempted_at,execution_id FROM fit_delivery WHERE post_id=1"
+                                        ).fetchone(), (None, None))
+
+    def test_exhausted_schedule_can_deliver_a_finished_cache_without_starting_source_or_model(self):
+        self.refresh([2])
+        with patch("job_search.poster_review.prepare_post", side_effect=AssertionError("unexpected OCR")):
+            digest = self.fit.scheduled_review(self.path, self.state, "out-of-time", ids=[1, 2],
+                                               profile=self.profile, deadline=time.monotonic(),
+                                               runner=lambda *_: self.fail("unexpected model"))
+        self.assertNotEqual(digest, "[SILENT]")
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(dict(db.execute("SELECT post_id,execution_id FROM fit_delivery WHERE post_id<3")),
+                             {1: None, 2: "out-of-time"})
+            self.assertIsNone(db.execute("SELECT attempted_at FROM fit_delivery WHERE post_id=1").fetchone()[0])
+
+    def test_scheduled_model_subprocess_cannot_take_the_publish_and_verification_reserve(self):
+        deadline = time.monotonic() + 900
+        def evaluate(attempt, profile, docs, directory, fds, *, timeout):
+            self.assertGreater(timeout, 300)
+            self.assertLessEqual(timeout, 660)
+            self.fit.fit_hermes.atomic_json(directory / (attempt + ".json"), response(attempt, profile, docs))
+
+        with patch.object(self.fit.fit_hermes, "run", evaluate):
+            digest = self.fit.scheduled_review(self.path, self.state, "timed-model", ids=[1],
+                                               profile=self.profile, deadline=deadline)
+        self.assertNotEqual(digest, "[SILENT]")
 
     def test_recheck_cached_profile_after_waiting_for_a_write_lock(self):
         self.refresh([1])

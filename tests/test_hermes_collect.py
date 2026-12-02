@@ -157,9 +157,13 @@ class HermesDashboardTests(unittest.TestCase):
         (self.root / "deployment.json").write_text(json.dumps({"job_id":"fixture-job"}))
         with patch.object(Path,"home",return_value=self.home), patch.object(subprocess,"run") as command, contextlib.redirect_stdout(output):
             command.return_value.stdout = '{"scheduled_digest":"stored for current"}'
-            hermes_collect.main()
+            with patch.object(hermes_collect.time, "monotonic", return_value=100):
+                hermes_collect.main()
         argv = command.call_args.args[0]
         self.assertEqual(argv[3:],["--db",str(self.root / "data/jobs.sqlite"),"scheduled","--execution-id","current"])
+        self.assertEqual(command.call_args.kwargs["timeout"], 3500)
+        deadline = float(command.call_args.kwargs["env"]["JOB_SCHEDULE_DEADLINE"])
+        self.assertEqual(deadline, 3600)
         self.assertEqual(json.loads(output.getvalue())["scheduled_digest"],"stored for current")
 
 
