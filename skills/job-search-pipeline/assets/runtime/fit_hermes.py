@@ -50,7 +50,13 @@ months(근거로 확인한 관련 경력 개월, 0 이상 정수), required_mont
 신입 또는 경력 중 하나로 지원 가능하거나 경력 무관이면 경력자 기준을 공통 최소 연차로 만들지 않는다.
 우대 기간·상한·범위는 JD의 조건 그대로 일반 status로 평가한다. 자료로 판단할 수 없으면 unknown으로 남긴다.
 tenure 이외에는 months나 required_months를 넣지 않는다. profile_ids에는 입력에 실제로 있는 ID만 넣고,
-근거가 전혀 없으면 빈 배열과 unknown을 쓴다. 모르는 필수 경험은 지원자에게 물을 구체적인 질문도 쓴다.
+공고에 명시된 요건을 지원자 자료로 판단할 수 없을 때만 unknown을 쓴다. 비울 수 있는 것은 profile_ids다.
+unknown도 evidence_lines와 quotes에 해당 JD의 실제 행 번호와 원문 인용을 하나 이상 짝지어 쓴다.
+예를 들어 JD 1행이 “Records management experience.”이고 지원자 경험이 확인되지 않을 때의 필드 예시는 다음과 같다.
+{"status":"unknown","evidence_lines":[1],"quotes":["Records management experience."],"profile_ids":[]}
+실제 평가에서는 해당 공고의 문구를 인용한다. 공고에 없는 학위·어학 등의 조건은 criteria와 질문에서 생략한다.
+명시된 필수 경험을 경력 자료로 확인할 수 없으면 그 경험을 구체적으로 질문한다. 명시된 업무·요건이 하나도 없으면 criteria=[]가 가능하다.
+원문 일부가 누락되거나 필수 조건을 판독할 수 없으면 complete=false로 둔다.
 """
 
 

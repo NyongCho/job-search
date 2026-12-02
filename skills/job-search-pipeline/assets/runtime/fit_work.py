@@ -16,12 +16,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import fit_hermes, scheduled_time
-from .company_logos import signal_logo_worker
-from .fit_digest import checked_link, dashboard_origin, review_decision, review_digest
-from .job_availability import _stamp, availability, deadline_view, source_document
-from .job_fit import assess_model_entry, evaluate_fit, jd_input, profile_jd, read_fit, recommendation_group, stable_hash, validate_entry
-from .logo_scope import eligible_post_ids
+import fit_hermes
+import scheduled_time
+from fit_digest import checked_link, dashboard_origin, review_decision, review_digest
+from job_availability import _stamp, availability, deadline_view, source_document
+from job_fit import assess_model_entry, evaluate_fit, jd_input, profile_jd, read_fit, recommendation_group, stable_hash, validate_entry
 
 DEFAULT_BATCH_SIZE = 3
 RUBRIC = stable_hash([2, fit_hermes.PROMPT])
@@ -156,7 +155,7 @@ def cache_manual_review(db, post_id, entry, fit):
 
 
 def migrate(jobs_path, state_path, *, profile=None):
-    from .collect_jobs import migrate_fit
+    from collect_jobs import migrate_fit
 
     migrate_fit(jobs_path)
     profile = read_profile() if profile is None else profile
@@ -378,7 +377,7 @@ def _slot(directory, count, *, wait=True):
 
 
 def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, directory, finish, deadline=None):
-    from .poster_review import hold_reason
+    from poster_review import hold_reason
 
     attempt = uuid.uuid4().hex
     maximum = int(os.environ.get("FIT_INPUT_CHAR_LIMIT", "60000"))
@@ -737,7 +736,7 @@ def refresh_fit_tasks(
     jobs_path, state_path, tasks, finish, *, profile=None, runner=None, batch_size=None, concurrency=None,
     poster_ids=None, deadline=None,
 ):
-    from .poster_review import prepare_post
+    from poster_review import prepare_post
 
     fixed = profile is not None
     profile = read_profile() if profile is None else profile
@@ -779,10 +778,6 @@ def refresh_fit_tasks(
     groups = [(path, [task for task in tasks if (task["post_id"] > 0) == positive])
               for positive, path in ((True, jobs_path), (False, state_path))]
 
-    # A dashboard refresh may have already skipped the logo before the fit makes the job a recommendation.
-    manual_ids = {task["post_id"] for task in tasks if task.get("run_id") and task["post_id"] > 0}
-    previously_outside = [i for i in manual_ids if not eligible_post_ids(jobs_path, state_path, i)]
-
     def run_batch(work):
         path, group = work
         while group:
@@ -801,16 +796,14 @@ def refresh_fit_tasks(
         batches = [(path, group[i:i + size]) for path, group in groups for i in range(0, len(group), size)]
         with ThreadPoolExecutor(slots) as pool:
             list(pool.map(run_batch, batches))
-    if any(eligible_post_ids(jobs_path, state_path, i) for i in previously_outside):
-        signal_logo_worker(jobs_path)
 
 
 def verify_openings(documents, *, fetch_page=None, fetch=None, deadline=None):
     """Resolve missing routing facts against the same role, without inferring an apply URL."""
-    from .collect_jobs import JOB_CATEGORIES, application_link, request_json
-    from .job_sources import fetch_posting, linked_job_locator, source_locator
-    from .public_fetch import fetch_public
-    from .refresh_job_availability import checked_inthiswork_posts, include_url, _external_facts
+    from collect_jobs import JOB_CATEGORIES, application_link, request_json
+    from job_sources import fetch_posting, linked_job_locator, source_locator
+    from public_fetch import fetch_public
+    from posting_checks import checked_inthiswork_posts, include_url, _external_facts
 
     def verify_official(doc, locator):
         try:
@@ -876,8 +869,8 @@ def verify_openings(documents, *, fetch_page=None, fetch=None, deadline=None):
 
 
 def _scheduled_targets(db, state_path, execution_id):
-    from .poster_backfill import select_posts
-    from .poster_review import hold_reason
+    from poster_backfill import select_posts
+    from poster_review import hold_reason
 
     # A retry (including recovery before delivery) must use the same OCR budget and assessment inputs.
     key = "poster_schedule:" + execution_id
@@ -919,7 +912,7 @@ def scheduled_review(
     verifier=None,
     deadline=None,
 ):
-    from .poster_review import hold_reason
+    from poster_review import hold_reason
 
     if dashboard_url:
         dashboard_url = dashboard_origin(dashboard_url)
@@ -1030,9 +1023,7 @@ def scheduled_review(
             )
         db.execute("INSERT INTO metadata VALUES(?,?)", ("fit_delivery:" + execution_id, "1"))
         db.execute("DELETE FROM metadata WHERE key=?", ("poster_schedule:" + execution_id,))
-    if any(decision == "recommend" for _, _, decision, _ in reviews):
-        signal_logo_worker(jobs_path)
-    return digest
+        return digest
 
 
 def main():
