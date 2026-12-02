@@ -164,3 +164,26 @@ class ReviewRoutingTests(unittest.TestCase):
             db.execute("UPDATE fit_items SET status='failed' WHERE post_id=5")
         self.assertIn("평가 오류", self.detail()["review_reason"])
         self.assertIn(5, self.items("processing_hold"))
+
+    def test_failed_fit_with_only_a_company_name_waits_for_the_job_body(self):
+        doc = {"title": "합성회사｜기획", "lines": ["합성회사"]}
+        result = route_review(doc, None, None, {}, evaluation_error=True)
+        self.assertEqual(result["route"], "hold")
+        self.assertIn("본문", result["reason"])
+
+    def test_failed_fit_shows_the_current_source_prerequisite_until_the_jd_is_ready(self):
+        from job_search import fit_work
+        fit_work.migrate(self.jobs, self.state, profile={})
+        with sqlite3.connect(self.jobs) as db:
+            doc = json.loads(db.execute("SELECT document FROM posts WHERE id=5").fetchone()[0])
+            doc.update(lines=["이번 채용은 서울 본사에서 진행합니다.", "모집 직무별 조건은 아래 포스터를 참고하세요."],
+                       images=[{"url": "https://example.org/hiring-poster.png"}])
+            db.execute("UPDATE posts SET document=?,fit_review=NULL,decision=NULL WHERE id=5", (json.dumps(doc),))
+            db.execute("UPDATE fit_items SET status='failed' WHERE post_id=5")
+        self.assertIn("포스터", self.detail()["review_reason"])
+        self.assertIn(5, self.items("processing_hold"))
+        with sqlite3.connect(self.jobs) as db:
+            doc["poster_evidence"] = {"status": "ready"}
+            doc["lines"] = ["서비스 개발 업무와 관련한 경력이 필요합니다."]
+            db.execute("UPDATE posts SET document=? WHERE id=5", (json.dumps(doc),))
+        self.assertIn("평가 오류", self.detail()["review_reason"])
