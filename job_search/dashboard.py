@@ -13,7 +13,7 @@ from werkzeug.exceptions import HTTPException, SecurityError
 
 from . import dashboard_store as store, refresh_api, refresh_queue
 from .company_logos import read_logo
-from .company_research import load_research, lookup_research
+from .company_research import ResearchCache, lookup_research
 
 ROOT = Path(__file__).resolve().parents[1]
 VIEW_LABELS = {"recommended": "추천", "interested": "관심", "preparing": "지원 준비",
@@ -48,7 +48,7 @@ def create_app(config=None):
     app = Flask(__name__)
     app.config.update(_environment())
     app.config.update(config or {})
-    research = load_research(app.config["COMPANY_RESEARCH"])
+    company_research = ResearchCache(app.config["COMPANY_RESEARCH"])
     base = app.config["BASE_URL"]
     if not store.safe_url(base):
         raise ValueError("A valid dashboard base URL is required")
@@ -131,6 +131,7 @@ def create_app(config=None):
             list_runs = refresh_api.find_runs(source, state, view, q)
             if post_id is not None:
                 detail_runs = refresh_api.find_runs(source, state, view, q, post_id)
+        research = company_research.current() if not shell or post_id is not None else {}
         if shell:
             listing = {"sort": sort, "page": page, "counts": dict.fromkeys(VIEW_LABELS, "–")}
         else:

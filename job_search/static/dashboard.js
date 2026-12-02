@@ -321,7 +321,7 @@ function applySnapshot(html) {
   if (detail) {
     syncReviewAnswers(document.querySelector("#review-answers"), next.querySelector("#review-answers"));
     selectors.push(".detail-company", "#job-detail > h2", ".detail-meta", ".detail-actions", "#detail-fit",
-                   "#detail-evidence", "#deadline-auto-value", "#deadline-manual-value");
+                   "#detail-evidence", "#company-review", "#deadline-auto-value", "#deadline-manual-value");
     next.querySelector(".jd-section").open = document.querySelector(".jd-section").open;
     document.querySelector(".back-link").href = next.querySelector(".back-link").href;
     const edit = document.querySelector("#deadline-edit"), badge = next.querySelector("#deadline-edit");

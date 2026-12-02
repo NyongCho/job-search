@@ -31,6 +31,36 @@ make test-live
 
 수집 스킬 번들은 앱 패키지와 독립적인 배포 단위입니다. 번들 코드를 바꿀 때는 `assets/runtime-manifest.json`도 갱신하고 `tests.test_job_search_skill`로 복사·설정·실행을 검증합니다.
 
+## 확인한 기업 평점 반영
+
+잡플래닛 기업 리뷰 페이지에서 공고의 고용주와 기업 프로필이 일치하는지 확인한 뒤, 조사일과 확인한 수치를 비공개 JSON 파일에 기록합니다. 아래는 입력 형식 예시입니다.
+
+```json
+{
+  "schema_version": 1,
+  "checked_on": "2026-01-15",
+  "companies": [{
+    "key": "example",
+    "name": "예시 기업",
+    "aliases": ["예시 기업"],
+    "status": "reviewed",
+    "rating": 3.5,
+    "review_count": 12,
+    "jobplanet_url": "https://www.jobplanet.co.kr/companies/123/reviews/example"
+  }]
+}
+```
+
+`aliases`에는 같은 기업으로 확인한 공고의 기업명을 넣습니다. 기존 기업을 갱신할 때는 같은 `key`와 프로필 ID를 사용합니다. `benefits_rating`, `work_life_rating`, `pros`, `cons`는 그 조사일에 확인한 항목만 입력합니다. 기업마다 조사일이 다르면 해당 기업에 `checked_on`을 지정할 수 있습니다.
+
+```sh
+cd ~/job_search/current
+.venv-dashboard/bin/python -m job_search.company_research \
+  --store ~/job_search/company_research.json --import-file ~/verified-companies.json
+```
+
+가져오기는 기업별 관측값을 교체하고 기존 별칭과 다른 기업의 조사 기록을 보존합니다. 목록이나 상세 화면을 새로고침하면 반영한 자료를 볼 수 있습니다. 프로필이 미확인인 기업은 상세 화면의 기업 검색 링크로 확인할 수 있습니다.
+
 ## Git과 배포
 
 브랜치 이름과 커밋·PR 작성법은 [브랜치·커밋·PR 작성 규칙](git-conventions.md)에 정리했습니다.
