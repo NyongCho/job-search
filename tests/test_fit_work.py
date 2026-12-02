@@ -498,6 +498,163 @@ class FitWorkTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(all(s == "done" for _, s, _ in self.saved))
 
+    def abandon_receipt(self, ids, model=response):
+        class ParentExited(BaseException):
+            pass
+
+        directory = Path(str(self.path) + ".fit-runs")
+        receipts = []
+        def interrupt(attempt, profile, docs):
+            receipt = directory / (attempt + ".json")
+            self.fit.fit_hermes.atomic_json(receipt, model(attempt, profile, docs))
+            receipts.append(receipt)
+            raise ParentExited()
+
+        with self.assertRaises(ParentExited):
+            self.refresh(ids, interrupt, batch_size=len(ids))
+        return receipts[0]
+
+    def test_next_cron_settles_unselected_receipts_and_preserves_usage_on_overlap(self):
+        def mixed(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            result["entries"][1]["assessment"]["criteria"][0]["quotes"] = ["다른 공고"]
+            return result
+
+        receipt = self.abandon_receipt([1, 2, 3], mixed)
+        raw = receipt.read_bytes()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE fit_items SET status='uncertain' WHERE post_id=2")
+            started, = db.execute("SELECT started FROM fit_attempts").fetchone()
+        for run in ("following", "again"):
+            # One member belongs to this delivery and two siblings are outside this target set.
+            self.fit.scheduled_review(self.path, self.state, run, ids=[3], profile=self.profile,
+                                      runner=lambda *_: self.fail("repeated model call"))
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT post_id,status,attempt_id FROM fit_items ORDER BY post_id").fetchall(),
+                             [(1, "done", receipt.stem), (2, "failed", receipt.stem), (3, "done", receipt.stem)])
+            metrics, = self.fit.usage(self.path, ["r-1"])
+            self.assertEqual((metrics["successful"], metrics["failed"], metrics["submitted"],
+                              metrics["calls"], metrics["input_tokens"]), (2, 1, 3, 1, 20))
+            self.assertAlmostEqual(metrics["elapsed_seconds"], receipt.stat().st_mtime - started, places=3)
+            self.assertEqual(db.execute("SELECT count(*) FROM fit_attempts").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM fit_delivery WHERE post_id IN (1,2) "
+                                        "AND execution_id IS NOT NULL").fetchone()[0], 0)
+        self.assertEqual(receipt.read_bytes(), raw)
+        self.assertEqual(jobs.get_posts(self.path, [1])[0]["fit_review"]["score"], 100)
+
+    def test_selected_orphan_is_reconciled_even_if_no_new_scheduled_batch_starts(self):
+        self.abandon_receipt([1, 2])
+        def out_of_time(jobs, state, tasks, finish, **kwargs):
+            self.assertEqual([t["post_id"] for t in tasks], [4])
+        with patch.object(self.fit, "refresh_fit_tasks", side_effect=out_of_time):
+            self.fit.scheduled_review(self.path, self.state, "cutoff", ids=[1, 4], profile=self.profile)
+        self.assertEqual([p["fit_review"]["score"] for p in jobs.get_posts(self.path, [1, 2])], [100, 100])
+
+    def test_restart_after_partial_batch_preserves_the_first_recorded_costs_and_counts_once(self):
+        class ParentExited(BaseException):
+            pass
+
+        tasks = [dict(post_id=i, id=f"first-{i}") for i in (1, 2)]
+        def first_commit(*_):
+            raise ParentExited()
+        with self.assertRaises(ParentExited):
+            self.fit.refresh_fit_tasks(self.path, self.state, tasks, first_commit, runner=response, profile=self.profile)
+        with sqlite3.connect(self.path) as db:
+            attempt, spent, elapsed = db.execute("SELECT attempt_id,metrics,elapsed_seconds FROM fit_attempts").fetchone()
+            self.assertEqual(db.execute("SELECT status FROM fit_items ORDER BY post_id").fetchall(), [("done",), ("running",)])
+        receipt = Path(str(self.path) + ".fit-runs") / (attempt + ".json")
+        sparse = json.loads(receipt.read_bytes())
+        del sparse["calls"]
+        self.fit.fit_hermes.atomic_json(receipt, sparse)
+        with ThreadPoolExecutor(2) as pool:
+            repairs = [pool.submit(self.fit.reconcile_finished_attempts, self.path, self.state, profile=self.profile)
+                       for _ in range(2)]
+            for repair in repairs:
+                repair.result(timeout=5)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT submitted,successful,failed,metrics,elapsed_seconds FROM fit_attempts").fetchall(),
+                             [(2, 2, 0, spent, elapsed)])
+
+    def test_reconciliation_skips_locked_receipt_missing_receipt_and_changed_inputs(self):
+        import fcntl
+
+        held = self.abandon_receipt([1])
+        self.abandon_receipt([2, 3])
+        missing = self.abandon_receipt([4])
+        write_hermes_session(missing.parent / missing.stem / "state.db", missing.stem,
+                             json.loads(missing.read_bytes())["entries"])
+        missing.unlink()
+        self.collect(2, suffix=" · 다른 요건")
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE fit_current SET input_key='superseded' WHERE post_id=3")
+        with held.with_suffix(".lock").open("rb") as guard, ThreadPoolExecutor(1) as pool:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            def sweep():
+                return self.fit.scheduled_review(self.path, self.state, "idle", ids=[], profile=self.profile)
+            future = pool.submit(sweep)
+            try:
+                self.assertEqual(future.result(timeout=3), "[SILENT]")
+            finally:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+        self.assertTrue(all(row["fit_review"] is None for row in jobs.get_posts(self.path, range(1, 5))))
+        self.fit.scheduled_review(self.path, self.state, "released", ids=[], profile=self.profile)
+        self.assertEqual(jobs.get_posts(self.path, [1])[0]["fit_review"]["score"], 100)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT post_id FROM fit_items WHERE status='running' ORDER BY post_id").fetchall(),
+                             [(2,), (3,), (4,)])
+
+    def test_only_a_dashboard_subscriber_to_the_same_attempt_retains_ownership(self):
+        from job_search import refresh_queue
+        from contextlib import closing
+
+        receipt = self.abandon_receipt([1, 2])
+        with closing(refresh_queue.connect(self.state)) as state, state:
+            refresh_queue.create_tables(state)
+        refresh_queue.enqueue(self.state, [(1, "v1"), (2, "v2")], "list")
+        with sqlite3.connect(self.state) as state:
+            subscriber, = state.execute("SELECT id FROM refresh_work WHERE post_id=1 AND kind='fit'").fetchone()
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO fit_watches VALUES(?,?,0)", (str(subscriber), receipt.stem))
+        self.assertEqual(self.fit.reconcile_finished_attempts(self.path, self.state, profile=self.profile), {2})
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT post_id,status FROM fit_items ORDER BY post_id").fetchall(),
+                             [(1, "running"), (2, "done")])
+
+    def test_worker_start_recovers_private_receipt_without_publishing_answer_text(self):
+        from job_search import refresh_queue, refresh_worker
+        from contextlib import closing
+
+        secret = "지원자가 적은 비공개 사실"
+        with closing(refresh_queue.connect(self.state)) as db, db:
+            refresh_queue.create_tables(db)
+            version = self.fit.stable_hash(self.fit.jd_input(jobs.get_posts(self.path, [1])[0]))
+            run = db.execute("INSERT INTO refresh_runs(scope,signature,created) VALUES('test','s',0)").lastrowid
+            db.execute("INSERT INTO review_answers VALUES(?,?,?,?,?)", (1, version, "경험이 있나요?", secret, run))
+        def private(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            entry, = result["entries"]
+            entry["reason"] = secret
+            entry["assessment"]["criteria"][0].update(profile_ids=["A0001"], evidence=secret)
+            return result
+        receipt = self.abandon_receipt([1], private)
+        with sqlite3.connect(self.state) as db:
+            v2 = self.fit.stable_hash(self.fit.jd_input(jobs.get_posts(self.path, [2])[0]))
+            db.execute("INSERT INTO review_answers VALUES(?,?,?,?,?)", (2, v2, "경험이 있나요?", secret, run))
+        preflight = dict.fromkeys(self.fit.COUNTERS, 0)
+        self.abandon_receipt([2], lambda *_: dict(preflight, submitted=0, entries=[]))
+        stop = threading.Event()
+        stop.set()
+        with patch.object(self.fit, "read_profile", return_value=self.profile):
+            refresh_worker.serve(self.path, self.state, stop, deadlines=None, logos=None, fits=None)
+        with sqlite3.connect(self.path) as db:
+            status, raw, computed, attempt = db.execute("SELECT status,entry,fit,attempt_id FROM fit_items WHERE post_id=1").fetchone()
+            self.assertEqual(db.execute("SELECT status,submitted,failed FROM fit_items JOIN fit_attempts USING(attempt_id) "
+                                        "WHERE post_id=2").fetchone(), ("failed", 0, 1))
+            self.assertEqual((status, attempt), ("done", receipt.stem))
+            self.assertNotIn(secret, raw + computed)
+            self.assertEqual(json.loads(computed)["answer_revision"], run)
+            self.assertEqual(json.loads(raw)["assessment"]["criteria"][0]["profile_ids"], ["A0001"])
+
     def test_changed_input_during_inference_never_publishes_old_score(self):
         self.fit.migrate(self.path, self.state, profile=self.profile)
 

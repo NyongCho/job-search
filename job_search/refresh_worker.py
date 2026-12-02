@@ -48,6 +48,7 @@ def serve(jobs, state, stop, *, deadlines, logos, fits, poll=0.5, fit_batch=fit_
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         queue.reset_running(state)
         review_answers.restore_completed(jobs, state)
+        fit_work.reconcile_finished_attempts(jobs, state)
         with ThreadPoolExecutor(max_workers=5) as pool:
             futures = [pool.submit(run, kind, batch) for kind, batch in
                        (("deadline", 25), ("deadline", 25), ("logo", 1), ("logo", 1), ("fit", fit_batch))]

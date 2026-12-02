@@ -580,7 +580,7 @@ def _save_fit(db, post_id, key, entry, fit):
                (json.dumps(entry, ensure_ascii=False), json.dumps(fit, ensure_ascii=False), post_id, key))
 
 
-def _complete(db, state, attempt, items, profile, fixed_profile, result, finish):
+def _complete(db, state, attempt, items, profile, fixed_profile, result, finish, *, finished_at=None):
     for task, key, fingerprint, doc in items:
         post_id = doc["id"]
         outcome, message = "failed", "평가 실행 확인 필요"
@@ -599,7 +599,8 @@ def _complete(db, state, attempt, items, profile, fixed_profile, result, finish)
             saved = db.execute(
                 "SELECT status,attempt_id FROM fit_items WHERE post_id=? AND input_key=?", (post_id, key)
             ).fetchone()
-            if saved["attempt_id"] != attempt:
+            same_attempt = saved and saved["attempt_id"] == attempt
+            if not same_attempt:
                 outcome, message = "skipped", "다른 평가 실행에 연결됨"
             elif fit:
                 _save_fit(db, post_id, key, entry, fit)
@@ -622,16 +623,93 @@ def _complete(db, state, attempt, items, profile, fixed_profile, result, finish)
                     "UPDATE fit_items SET status=? WHERE post_id=? AND input_key=?",
                     ("failed" if result is not None else "uncertain", post_id, key),
                 )
-            if result is not None and saved["status"] in {"running", "uncertain"}:
+            if result is not None and same_attempt and saved["status"] in {"running", "uncertain"}:
                 measured = {k: result.get(k) for k in COUNTERS}
                 db.execute(
                     """UPDATE fit_attempts SET successful=coalesce(successful,0)+?,
-                    failed=coalesce(failed,0)+?,submitted=coalesce(?,submitted),metrics=?,
-                    elapsed_seconds=coalesce(elapsed_seconds,?-started) WHERE attempt_id=?""",
+                    failed=coalesce(failed,0)+?,submitted=CASE WHEN metrics IS NULL THEN coalesce(?,submitted) ELSE submitted END,
+                    metrics=coalesce(metrics,?),elapsed_seconds=coalesce(elapsed_seconds,max(0,?-started)) WHERE attempt_id=?""",
                     (int(fit is not None), int(fit is None), result.get("submitted"),
-                     json.dumps(measured), time.time(), attempt),
+                     json.dumps(measured), finished_at if finished_at is not None else time.time(), attempt),
                 )
         finish(task, outcome, message)
+
+
+@contextmanager
+def _finished_receipt(directory, attempt):
+    with ExitStack() as handles:
+        try:
+            guard = handles.enter_context((directory / (attempt + ".lock")).open("rb"))
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (directory / (attempt + ".json")).open(encoding="utf-8") as receipt:
+                result = json.load(receipt)
+                finished_at = os.fstat(receipt.fileno()).st_mtime
+        except (OSError, ValueError):
+            yield None
+        else:
+            yield (result, finished_at) if isinstance(result, dict) else None
+
+
+def reconcile_finished_attempts(jobs_path, state_path, *, profile=None):
+    """Finish abandoned current inputs from final receipts and return the settled post IDs."""
+    directory = Path(str(Path(jobs_path).resolve()) + ".fit-runs")
+    settled = set()
+    if not directory.is_dir():
+        return settled
+
+    def finish(post_id, status, message):
+        if status in ("done", "failed"):
+            settled.add(post_id)
+
+    fixed = profile is not None
+    pending = """FROM fit_items JOIN fit_current USING(post_id,input_key)
+                 WHERE status IN ('running','uncertain') AND attempt_id IS NOT NULL"""
+    with closing(_db(state_path)) as state:
+        queued = {}
+        if _exists(state, "refresh_work"):
+            for work_id, post_id in state.execute(
+                    "SELECT id,post_id FROM refresh_work WHERE kind='fit' AND status IN ('queued','running')"):
+                queued.setdefault(post_id, []).append(str(work_id))
+        for path in (jobs_path, state_path):
+            with closing(_db(path)) as db:
+                if not _exists(db, "fit_items"):
+                    continue
+                for (attempt,) in db.execute("SELECT DISTINCT attempt_id " + pending).fetchall():
+                    with _finished_receipt(directory, attempt) as finished:
+                        if finished is None:
+                            continue
+                        result, finished_at = finished
+                        # Ownership and status may have changed before this lock was acquired.
+                        rows = db.execute("SELECT post_id,input_key " + pending + " AND attempt_id=?", (attempt,)).fetchall()
+                        for post_id, key in rows:
+                            if post_id in queued and db.execute("""SELECT 1 FROM fit_watches WHERE attempt_id=?
+                                    AND work_id IN (SELECT value FROM json_each(?))""",
+                                    (attempt, json.dumps(queued[post_id]))).fetchone():
+                                continue  # A dashboard subscriber will complete its original work item.
+                            try:
+                                row = _post(db, post_id)
+                                if not row:
+                                    continue
+                                document = json.loads(row["document"])
+                                jd = jd_input(document)
+                            except (AttributeError, KeyError, TypeError, ValueError):
+                                continue
+                            version = stable_hash(jd)
+                            answers, revision = _answer_facts(state, post_id, version)
+                            if profile is None:
+                                profile = read_profile()
+                            if _versioned_key(db, document, profile, answers) != key:
+                                continue
+                            doc = dict(id=post_id, version=version, **jd)
+                            verified = result
+                            if answers:
+                                doc.update(answer_facts=answers, answer_revision=revision)
+                                verified = fit_hermes.private_receipt(result, profile, doc)
+                                if type(result.get("submitted")) is int:
+                                    verified["submitted"] = result["submitted"]
+                            item = (post_id, key, row["fingerprint"], doc)
+                            _complete(db, state, attempt, [item], profile, fixed, verified, finish, finished_at=finished_at)
+    return settled
 
 
 def refresh_fit_tasks(
@@ -811,10 +889,11 @@ def scheduled_review(
             "UPDATE fit_delivery SET attempted_at=? WHERE post_id IN (SELECT value FROM json_each(?))",
             (time.time(), json.dumps(target_ids)),
         )
+    settled = reconcile_finished_attempts(jobs_path, state_path, profile=profile if explicit else None)
     tasks = [dict(id=f"cron:{execution_id}:{post_id}", post_id=post_id, version="") for post_id in target_ids]
     refresh_fit_tasks(
-        jobs_path, state_path, tasks, lambda *args: None, profile=profile if explicit else None, runner=runner,
-        poster_ids=poster_ids,
+        jobs_path, state_path, [task for task in tasks if task["post_id"] not in settled], lambda *args: None,
+        profile=profile if explicit else None, runner=runner, poster_ids=poster_ids,
     )
     # Network verification runs outside SQLite write locks. The fingerprint is checked again before delivery.
     docs, versions = [], {}
