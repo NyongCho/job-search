@@ -9,7 +9,6 @@ import sqlite3
 import subprocess
 import time
 import uuid
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
@@ -19,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 import fit_hermes
 from fit_digest import checked_link, dashboard_origin, review_decision, review_digest
 from job_availability import _stamp, availability, deadline_view, source_document
-from job_fit import evaluate_fit, jd_input, profile_jd, read_fit, recommendation_group, stable_hash, validate_entry
+from job_fit import assess_model_entry, evaluate_fit, jd_input, profile_jd, read_fit, recommendation_group, stable_hash, validate_entry
 
 DEFAULT_BATCH_SIZE = 3
 RUBRIC = stable_hash([2, fit_hermes.PROMPT])
@@ -461,6 +460,22 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
                     dict(id=row["id"], version=version, **jd,
                          **({"answer_facts": facts, "answer_revision": revision} if facts else {})),
                 )
+                if saved and saved["status"] == "failed" and saved["attempt_id"]:
+                    # The input key includes the JD, profile, rubric, answers and manual revision.
+                    # Only replay the final receipt; private attempts never recover raw session text.
+                    receipt = directory / (saved["attempt_id"] + ".json")
+                    try:
+                        result = json.loads(receipt.read_text(encoding="utf-8"))
+                        if facts and isinstance(result, dict):
+                            result = fit_hermes.private_receipt(result, profile, item[-1])
+                        entry, fit = _assess_result(result, item[-1], profile)
+                    except (OSError, ValueError, TypeError, KeyError, IndexError):
+                        pass  # Missing or unusable evidence needs a fresh evaluation.
+                    else:
+                        _save_fit(db, row["id"], key, entry, fit)
+                        _publish(db, state, row, entry, fit)
+                        cached.append((task, "done", "기존 응답 재검증"))
+                        continue
                 if saved and saved["status"] in {"running", "uncertain"}:
                     prev = saved["attempt_id"]
                     db.execute("INSERT OR IGNORE INTO fit_watches VALUES(?,?,0)", (str(task["id"]), prev))
@@ -547,26 +562,32 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
         return unsubmitted + overflow
 
 
+def _assess_result(result, doc, profile):
+    entries = result.get("entries") if isinstance(result, dict) else None
+    if not isinstance(entries, list):
+        entries = []
+    matches = [e for e in entries if isinstance(e, dict) and type(e.get("id")) is int and e["id"] == doc["id"]]
+    if len(matches) != 1:
+        raise ValueError((result.get("error") if isinstance(result, dict) else None) or "평가 응답에서 공고 누락 또는 중복")
+    entry, fit = assess_model_entry(matches[0], doc, {**profile, **doc.get("answer_facts", {})})
+    if "answer_revision" in doc:
+        fit["answer_revision"] = doc["answer_revision"]
+    return entry, fit
+
+
+def _save_fit(db, post_id, key, entry, fit):
+    db.execute("UPDATE fit_items SET status='done',entry=?,fit=? WHERE post_id=? AND input_key=?",
+               (json.dumps(entry, ensure_ascii=False), json.dumps(fit, ensure_ascii=False), post_id, key))
+
+
 def _complete(db, state, attempt, items, profile, fixed_profile, result, finish):
-    entries = result.get("entries", []) if isinstance(result, dict) else []
-    entries = entries if isinstance(entries, list) else []
-    counts = Counter(e["id"] for e in entries if isinstance(e, dict) and type(e.get("id")) is int)
-    by_id = {
-        e["id"]: e
-        for e in entries
-        if isinstance(e, dict) and type(e.get("id")) is int and counts[e["id"]] == 1
-    }
     for task, key, fingerprint, doc in items:
         post_id = doc["id"]
         outcome, message = "failed", "평가 실행 확인 필요"
-        entry, fit = by_id.get(post_id), None
+        entry, fit = None, None
         if result is not None:
             try:
-                if not entry:
-                    raise ValueError(result.get("error") or "평가 응답에서 공고 누락 또는 중복")
-                fit = validate_entry(entry, doc, {**profile, **doc.get("answer_facts", {})})
-                if "answer_revision" in doc:
-                    fit["answer_revision"] = doc["answer_revision"]
+                entry, fit = _assess_result(result, doc, profile)
                 outcome, message = "done", "평가 완료"
             except (ValueError, KeyError, TypeError, IndexError) as error:
                 message = str(error)
@@ -581,15 +602,7 @@ def _complete(db, state, attempt, items, profile, fixed_profile, result, finish)
             if saved["attempt_id"] != attempt:
                 outcome, message = "skipped", "다른 평가 실행에 연결됨"
             elif fit:
-                db.execute(
-                    """UPDATE fit_items SET status='done',entry=?,fit=? WHERE post_id=? AND input_key=?""",
-                    (
-                        json.dumps(entry, ensure_ascii=False),
-                        json.dumps(fit, ensure_ascii=False),
-                        post_id,
-                        key,
-                    ),
-                )
+                _save_fit(db, post_id, key, entry, fit)
                 latest_profile = profile if fixed_profile else read_profile()
                 # Metadata-only replacement can bind the completed assessment to the new fingerprint.
                 current_doc = json.loads(row["document"]) if row else {}

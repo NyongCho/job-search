@@ -85,6 +85,21 @@ class HermesSessionTests(unittest.TestCase):
     def test_private_evaluation_disables_session_storage(self):
         self.run_adapter_main("answered", private=True)
 
+    def test_private_unknown_tenure_is_projected_without_the_submitted_answer(self):
+        doc = dict(id=1, version="jd", lines=["배포 경력 2년 이상"], answer_facts={"A1": "질문\n개인 답변"})
+        item = dict(key="기간", label="개인 답변", category="required", status="tenure", months=None,
+                    required_months=24, evidence_lines=[1], quotes=doc["lines"], profile_ids=["A1"],
+                    evidence="개인 답변")
+        entry = dict(id=1, version="jd", decision="needs_review", reason="개인 답변",
+                     required_summary="개인 답변", evidence_lines=[1], assessment=dict(
+                         version=1, complete=True, eligibility="eligible", preference="unknown", criteria=[item]))
+        receipt = fit_hermes.private_receipt({"entries": [entry], "calls": 1}, {}, doc)
+        self.assertEqual(len(receipt["entries"]), 1)
+        self.assertNotIn("개인 답변", json.dumps(receipt, ensure_ascii=False))
+        safe, = receipt["entries"][0]["assessment"]["criteria"]
+        self.assertEqual((safe["status"], safe["quotes"], safe["profile_ids"]), ("unknown", doc["lines"], ["A1"]))
+        self.assertNotIn("months", safe)
+
     def test_recovery_prefers_receipt_then_profile_then_legacy_database(self):
         attempt = "evaluation"
 
