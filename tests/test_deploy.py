@@ -429,11 +429,79 @@ class DeploymentTests(unittest.TestCase):
 
     def test_busy_timeout_restores_schedule_without_switching(self):
         with patch.object(deploy, 'hermes', return_value={'enabled': True}) as control, \
-             patch.object(deploy, 'wait_idle', side_effect=TimeoutError('busy')):
+             patch.object(deploy, 'service', wraps=deploy.service) as services, \
+             patch.object(deploy, 'busy', return_value=True), \
+             patch.object(deploy.time, 'monotonic', side_effect=[0, 2 * 60 * 60]):
             with self.assertRaises(TimeoutError):
                 deploy.activate(self.root, self.new, self.config)
         self.assertEqual((self.root / 'current').resolve(), self.old)
         self.assertEqual([c.args[0] for c in control.call_args_list], ['get', 'pause', 'resume'])
+        self.assertFalse(any(c.args[0] in ('stop', 'start', 'restart') for c in services.call_args_list))
+        self.assertFalse((self.root / '.deploy/transaction.json').exists())
+
+    def test_long_scheduled_review_keeps_services_active_until_cutover(self):
+        for release in (self.old, self.new):
+            self.enable_logo_support(release)
+            (release / 'deploy' / deploy.REFRESH_SERVICE).touch()
+        states, unit_action = self.logo_units()
+        states.update({deploy.REFRESH_SERVICE: 'active', 'job-dashboard.service': 'active',
+                       'job-availability.timer': 'active', 'job-availability.service': 'inactive'})
+        now = 0
+        final_checks = []
+
+        def systemctl(action, unit):
+            if action == 'is-active' and unit == 'job-availability.service':
+                self.assertEqual(states['job-availability.timer'], 'inactive')
+                final_checks.append('availability')
+            return unit_action(action, unit)
+
+        def busy(config):
+            if states[deploy.REFRESH_SERVICE] == 'inactive':
+                final_checks.append('cron')
+            return now < 3900
+
+        def sleep(seconds):
+            nonlocal now
+            self.assertEqual([c.args[0] for c in control.call_args_list], ['get', 'pause'])
+            self.assertEqual((self.root / 'current').resolve(), self.old)
+            for unit in (deploy.REFRESH_SERVICE, deploy.LOGO_PATH, 'job-dashboard.service', 'job-availability.timer'):
+                self.assertEqual(states[unit], 'active')
+            now += 900  # The running review takes over an hour.
+
+        def drain(jobs):
+            self.assertEqual(final_checks, ['cron', 'availability'])
+            self.assertEqual(states[deploy.REFRESH_SERVICE], 'inactive')
+            self.assertEqual(states[deploy.LOGO_PATH], 'inactive')
+            self.assertEqual(states['job-availability.timer'], 'inactive')
+            self.assertEqual(states['job-dashboard.service'], 'active')
+            self.assertEqual((self.root / 'current').resolve(), self.old)
+
+        with patch.object(deploy, 'hermes', return_value={'enabled': True}) as control, \
+             patch.object(deploy, 'service', side_effect=systemctl), \
+             patch.object(deploy, 'busy', side_effect=busy), \
+             patch.object(deploy.time, 'monotonic', side_effect=lambda: now), patch.object(deploy.time, 'sleep', sleep), \
+             patch.object(deploy, 'wait_fit_writers', side_effect=drain) as slots, \
+             patch.object(deploy, 'healthy', return_value=True):
+            deploy.activate(self.root, self.new, self.config)
+        slots.assert_called_once()
+        self.assertEqual((self.root / 'current').resolve(), self.new)
+        self.assertEqual(states[deploy.REFRESH_SERVICE], 'active')
+        self.assertEqual(control.call_args.args[0], 'resume')
+
+    def test_recover_during_scheduled_review_only_releases_owned_pause(self):
+        journal = self.root / '.deploy/transaction.json'
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                journal.write_text(json.dumps({'previous': str(self.old), 'phase': 'waiting_for_scheduled_review',
+                                               'resume_job': enabled, 'reason': 'test-pause'}))
+                with patch.object(deploy, 'hermes') as control, patch.object(deploy, 'service') as services:
+                    deploy.recover(self.root, self.config)
+                services.assert_not_called()
+                if enabled:
+                    control.assert_called_once_with('resume', self.config, 'test-pause')
+                else:
+                    control.assert_not_called()
+                self.assertFalse(journal.exists())
 
     def test_failed_schedule_restore_retains_recovery_journal(self):
         def hermes(action, config, reason):
@@ -448,7 +516,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(journal['previous'], str(self.old))
 
     def test_main_advancing_during_idle_wait_never_stops_web_or_switches(self):
-        def finish_wait(config):
+        def finish_wait(config, **kwargs):
             self.fetch.return_value = (None, 'b' * 40)
         with patch.object(deploy, 'hermes', return_value={'enabled': True}) as control, \
              patch.object(deploy, 'service', wraps=deploy.service) as services, \

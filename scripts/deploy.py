@@ -157,9 +157,10 @@ def busy(config):
         db.close()
 
 
-def wait_idle(config, seconds=600):
+def wait_idle(config, seconds=600, *, scheduled_only=False):
     deadline = time.monotonic() + seconds
-    while busy(config) or service('is-active', 'job-availability.service') not in {'inactive', 'failed'}:
+    while busy(config) or (not scheduled_only and
+                           service('is-active', 'job-availability.service') not in {'inactive', 'failed'}):
         if time.monotonic() >= deadline:
             raise TimeoutError('Job still busy; retry deployment after it finishes')
         time.sleep(5)
@@ -276,10 +277,6 @@ def activate(root, release, config, *, migrate_cards=False, migrate_fit=False, m
     backup = root / '.deploy/backups' / release.name
     transaction = {'previous': str(previous), 'release': str(release), 'reason': reason,
                    'resume_job': bool(hermes('get', config, reason)['enabled']),
-                   'restart_timer': service('is-active', 'job-availability.timer') in {'active', 'activating'},
-                   'restart_logo_path': logo_path_active(),
-                   'restart_refresh_worker': refresh_worker_active(),
-                   'web_was_active': service('is-active', 'job-dashboard.service') in {'active', 'activating'},
                    'web_stopped': False, 'backup': str(backup), 'migrate_cards': migrate_cards,
                    'migrate_fit': migrate_fit, 'migrate_refresh': migrate_refresh}
 
@@ -287,14 +284,26 @@ def activate(root, release, config, *, migrate_cards=False, migrate_fit=False, m
         transaction['phase'] = phase
         write_json(journal, transaction)
 
-    checkpoint('pausing_writers')
+    checkpoint('waiting_for_scheduled_review')
+    try:
+        if transaction['resume_job']:
+            hermes('pause', config, reason)
+        wait_idle(config, seconds=2 * 60 * 60, scheduled_only=True)
+        transaction.update(
+            restart_timer=service('is-active', 'job-availability.timer') in {'active', 'activating'},
+            restart_logo_path=logo_path_active(),
+            restart_refresh_worker=refresh_worker_active(),
+            web_was_active=service('is-active', 'job-dashboard.service') in {'active', 'activating'},
+        )
+        checkpoint('pausing_writers')
+    except BaseException:
+        cancel_scheduled_wait(journal, transaction, config)
+        raise
     clear_journal = False
     try:
         if transaction['restart_refresh_worker'] or (previous / 'deploy' / REFRESH_SERVICE).is_file():
             pause_refresh_worker()
         pause_logo_worker()
-        if transaction['resume_job']:
-            hermes('pause', config, reason)
         service('stop', 'job-availability.timer')
         wait_idle(config)
         jobs, state = database_paths(root, config)
@@ -345,12 +354,21 @@ def activate(root, release, config, *, migrate_cards=False, migrate_fit=False, m
             journal.unlink()
 
 
+def cancel_scheduled_wait(journal, transaction, config):
+    if transaction['resume_job']:
+        hermes('resume', config, transaction['reason'])
+    journal.unlink()
+
+
 def recover(root, config):
     journal = root / '.deploy/transaction.json'
     transaction = json.loads(journal.read_text())
     previous = Path(transaction['previous']).resolve(strict=True)
     if previous.parent != (root / 'releases').resolve():
         raise RuntimeError('Recovery release must belong to this installation')
+    if transaction.get('phase') == 'waiting_for_scheduled_review':
+        cancel_scheduled_wait(journal, transaction, config)
+        return
     if 'restart_logo_path' not in transaction:
         # Older deployers never changed the watcher's state.
         transaction['restart_logo_path'] = logo_path_active()
