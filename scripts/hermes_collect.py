@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -75,8 +76,10 @@ def main():
         command = [str(python), "-m", "job_search.collect_jobs", "--db", str(jobs), "scheduled", "--execution-id", current[0]]
         if dashboard_url:
             command.extend(["--dashboard-url", dashboard_url])
+        timeout = 3500
+        env["JOB_SCHEDULE_DEADLINE"] = str(time.monotonic() + timeout)
         result = subprocess.run(command,
-                                cwd=release, env=env, stdout=subprocess.PIPE, text=True, timeout=3500, check=True)
+                                cwd=release, env=env, stdout=subprocess.PIPE, text=True, timeout=timeout, check=True)
         payload.update(json.loads(result.stdout))
     print(json.dumps(payload, ensure_ascii=False))
 

@@ -420,6 +420,7 @@ def scheduled_batch(db_path):
 
 
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -448,6 +449,9 @@ def main():
         result = {"collection": collect(args.db), "status": status(args.db), "pending": pending(args.db)}
     elif args.command == "scheduled":
         from .fit_work import migrate, scheduled_review
+        from . import scheduled_time
+        deadline = started + scheduled_time.PRERUN_SECONDS
+        deadline = min(deadline, float(os.environ.get("JOB_SCHEDULE_DEADLINE", deadline)))
         state = args.state or Path(os.environ.get("DASHBOARD_STATE_DB", args.db.parent / "dashboard/dashboard.sqlite"))
         ids = scheduled_batch(args.db)
         if ids == []:
@@ -456,9 +460,15 @@ def main():
             with closing(connect(args.db)):
                 pass
             migrate(args.db,state)
-            result = {"collection":collect(args.db)} if ids is None else {}
+            result = {}
+            if ids is None:
+                try:
+                    with scheduled_time.before(deadline - scheduled_time.PUBLISH_SECONDS - scheduled_time.VERIFY_SECONDS):
+                        result["collection"] = collect(args.db)
+                except scheduled_time.BudgetExpired:
+                    result["collection"] = {"deferred": True}
             result["scheduled_digest"] = scheduled_review(args.db,state,args.execution_id,
-                                                          dashboard_url=args.dashboard_url,ids=ids)
+                                                          dashboard_url=args.dashboard_url,ids=ids,deadline=deadline)
     elif args.command == "migrate-fit":
         result = migrate_fit(args.db)
     elif args.command == "prepare-backfill":

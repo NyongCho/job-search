@@ -78,6 +78,27 @@ class HermesSessionTests(unittest.TestCase):
         else:
             session_db.assert_called_once()
 
+    def test_prompt_shows_a_grounded_unknown_and_validator_rejects_an_unlisted_requirement(self):
+        from job_search.job_fit import assess_model_entry
+
+        doc = {"id": 1, "version": "jd", "lines": ["Records management experience."]}
+        objects = [json.loads(line) for line in fit_hermes.prompt({}, [doc]).splitlines() if line.startswith("{")]
+        example, = [obj for obj in objects if obj.get("status") == "unknown"]
+        item = dict(example, key="records", label="기록 관리 경험", category="required", evidence="")
+        review = dict(version=1, complete=True, preference="preferred", eligibility="eligible",
+                      question="기록 관리 경험이 있나요?", criteria=[item])
+        entry = dict(id=1, version="jd", decision="needs_review", reason="경험 확인 필요", required_summary="기록 관리 경험",
+                     evidence_lines=[1], assessment=review)
+        _, fit = assess_model_entry(entry, doc, {})
+        self.assertEqual((fit["criteria"][0]["status"], fit["score"]), ("unknown", None))
+        review["criteria"].append(dict(item, key="education", label="불명확한 학력 조건", evidence_lines=[], quotes=[]))
+        with self.assertRaisesRegex(ValueError, "evidence_lines"):
+            assess_model_entry(entry, doc, {})
+        review.update(complete=False, criteria=[])
+        _, fit = assess_model_entry(dict(entry, evidence_lines=[]), dict(doc, lines=[]), {})
+        self.assertIsNone(fit["score"])
+        self.assertFalse(fit["complete"])
+
     def test_new_evaluations_open_separate_hermes_profiles(self):
         for attempt in ("first", "second"):
             self.run_adapter_main(attempt)

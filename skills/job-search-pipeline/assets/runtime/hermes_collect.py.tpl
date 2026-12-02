@@ -4,6 +4,7 @@ import os
 import subprocess
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 
@@ -30,9 +31,10 @@ def main():
         command = [config["python"], str(root / "collect_jobs.py"), "scheduled", "--execution-id", current[0]]
         if config.get("dashboard_url"):
             command.extend(["--dashboard-url",config["dashboard_url"]])
-        result = subprocess.run(command, env={**os.environ,"HERMES_HOME":config["hermes_home"],
+        timeout = 3500
+        result = subprocess.run(command, env={**os.environ,"JOB_SCHEDULE_DEADLINE":str(time.monotonic()+timeout),"HERMES_HOME":config["hermes_home"],
                                              "HERMES_REPO":config["hermes_repo"]},
-                                cwd=root, capture_output=True, text=True, timeout=3500, check=True)
+                                cwd=root, capture_output=True, text=True, timeout=timeout, check=True)
         payload.update(json.loads(result.stdout))
     print(json.dumps(payload, ensure_ascii=False))
 

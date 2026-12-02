@@ -8,14 +8,16 @@ import re
 import sqlite3
 import subprocess
 import time
+from threading import Lock
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import fit_hermes
+import scheduled_time
 from fit_digest import checked_link, dashboard_origin, review_decision, review_digest
 from job_availability import _stamp, availability, deadline_view, source_document
 from job_fit import assess_model_entry, evaluate_fit, jd_input, profile_jd, read_fit, recommendation_group, stable_hash, validate_entry
@@ -353,7 +355,7 @@ def _publish(db, state, row, entry, fit, verified=None, *, use_previous_check=Tr
 
 
 @contextmanager
-def _slot(directory, count):
+def _slot(directory, count, *, wait=True):
     # The child inherits the slot fd. After a parent crash, recovery waits for its durable output.
     while True:
         for i in range(count):
@@ -368,10 +370,13 @@ def _slot(directory, count):
                 finally:
                     handle.close()
                 return
+        if not wait:
+            yield None
+            return
         time.sleep(0.1)
 
 
-def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, directory, finish):
+def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, directory, finish, deadline=None):
     from poster_review import hold_reason
 
     attempt = uuid.uuid4().hex
@@ -381,6 +386,7 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
         closing(_db(path)) as db,
         closing(_db(state_path)) as state,
     ):
+        scheduled_slot = None
         todo, cached, recovering, aliases = [], [], {}, {}
         docs, overflow = [], []
         with state, db:
@@ -411,6 +417,36 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
                         cached.append((task, "skipped", "답변 이후 공고 내용이 변경됐어요."))
                         continue
                 key = _versioned_key(db, doc, profile, facts)
+                saved = db.execute(
+                    "SELECT * FROM fit_items WHERE post_id=? AND input_key=?", (row["id"], key)
+                ).fetchone()
+                item = (
+                    task,
+                    key,
+                    row["fingerprint"],
+                    dict(id=row["id"], version=version, **jd,
+                         **({"answer_facts": facts, "answer_revision": revision} if facts else {})),
+                )
+                recovered = None
+                if saved and saved["status"] == "failed" and saved["attempt_id"]:
+                    # The input key includes the JD, profile, rubric, answers and manual revision.
+                    # Only replay the final receipt; private attempts never recover raw session text.
+                    receipt = directory / (saved["attempt_id"] + ".json")
+                    try:
+                        result = json.loads(receipt.read_text(encoding="utf-8"))
+                        if facts and isinstance(result, dict):
+                            result = fit_hermes.private_receipt(result, profile, item[-1])
+                        recovered = _assess_result(result, item[-1], profile)
+                    except (OSError, ValueError, TypeError, KeyError, IndexError):
+                        pass  # Missing or unusable evidence needs a fresh evaluation.
+                known = saved and saved["status"] in {"done", "running", "uncertain"}
+                if deadline is not None and not (known or recovered):
+                    if time.monotonic() + scheduled_time.MIN_MODEL_SECONDS > deadline:
+                        continue
+                    if scheduled_slot is None:
+                        scheduled_slot = handles.enter_context(_slot(directory, slots, wait=False))
+                    if scheduled_slot is None:
+                        continue
                 current = db.execute(
                     "SELECT input_key FROM fit_current WHERE post_id=?", (row["id"],)
                 ).fetchone()
@@ -424,9 +460,6 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
                         )
                     else:
                         db.execute("DELETE FROM profile_fits WHERE post_id=?", (row["id"],))
-                saved = db.execute(
-                    "SELECT * FROM fit_items WHERE post_id=? AND input_key=?", (row["id"], key)
-                ).fetchone()
                 if saved and saved["status"] == "done":
                     previous = json.loads(saved["fit"])
                     if revision is not None:
@@ -453,29 +486,12 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
                     _publish(db, state, row, {}, fit)
                     cached.append((task, "done", "공고 원문이 없어 평가를 보류했습니다."))
                     continue
-                item = (
-                    task,
-                    key,
-                    row["fingerprint"],
-                    dict(id=row["id"], version=version, **jd,
-                         **({"answer_facts": facts, "answer_revision": revision} if facts else {})),
-                )
-                if saved and saved["status"] == "failed" and saved["attempt_id"]:
-                    # The input key includes the JD, profile, rubric, answers and manual revision.
-                    # Only replay the final receipt; private attempts never recover raw session text.
-                    receipt = directory / (saved["attempt_id"] + ".json")
-                    try:
-                        result = json.loads(receipt.read_text(encoding="utf-8"))
-                        if facts and isinstance(result, dict):
-                            result = fit_hermes.private_receipt(result, profile, item[-1])
-                        entry, fit = _assess_result(result, item[-1], profile)
-                    except (OSError, ValueError, TypeError, KeyError, IndexError):
-                        pass  # Missing or unusable evidence needs a fresh evaluation.
-                    else:
-                        _save_fit(db, row["id"], key, entry, fit)
-                        _publish(db, state, row, entry, fit)
-                        cached.append((task, "done", "기존 응답 재검증"))
-                        continue
+                if recovered:
+                    entry, fit = recovered
+                    _save_fit(db, row["id"], key, entry, fit)
+                    _publish(db, state, row, entry, fit)
+                    cached.append((task, "done", "기존 응답 재검증"))
+                    continue
                 if saved and saved["status"] in {"running", "uncertain"}:
                     prev = saved["attempt_id"]
                     db.execute("INSERT OR IGNORE INTO fit_watches VALUES(?,?,0)", (str(task["id"]), prev))
@@ -515,7 +531,10 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
         for prior, items in recovering.items():
             # A different slot can still be running this exact attempt.
             with (directory / (prior + ".lock")).open("a+") as prior_guard:
-                fcntl.flock(prior_guard, fcntl.LOCK_EX)
+                try:
+                    fcntl.flock(prior_guard, fcntl.LOCK_EX | (fcntl.LOCK_NB if deadline is not None else 0))
+                except BlockingIOError:
+                    continue  # Its owner can finish; a scheduled digest cannot wait on another process.
                 result = fit_hermes.recover(directory, prior)
                 if result is None and not (directory / (prior + ".submitted")).exists():
                     # Both parent and child have released this guard. The adapter fsyncs the marker
@@ -536,7 +555,7 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
                     _complete(db, state, prior, items, profile, fixed_profile, result, finish)
         if not todo:
             return unsubmitted
-        with _slot(directory, slots) as fd:
+        with (nullcontext(scheduled_slot) if deadline is not None else _slot(directory, slots)) as fd:
             try:
                 if runner:
                     result = runner(attempt, profile, docs)
@@ -544,7 +563,8 @@ def _batch(path, state_path, tasks, profile, fixed_profile, runner, slots, direc
                         result = fit_hermes.private_receipt(result, profile, docs[0])
                     fit_hermes.atomic_json(directory / (attempt + ".json"), result)
                 else:
-                    fit_hermes.run(attempt, profile, docs, directory, (fd, guard.fileno()))
+                    kwargs = {} if deadline is None else {"timeout": max(0.01, deadline - time.monotonic())}
+                    fit_hermes.run(attempt, profile, docs, directory, (fd, guard.fileno()), **kwargs)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 if runner is None and not (directory / (attempt + ".submitted")).exists():
                     fit_hermes.atomic_json(
@@ -580,7 +600,7 @@ def _save_fit(db, post_id, key, entry, fit):
                (json.dumps(entry, ensure_ascii=False), json.dumps(fit, ensure_ascii=False), post_id, key))
 
 
-def _complete(db, state, attempt, items, profile, fixed_profile, result, finish):
+def _complete(db, state, attempt, items, profile, fixed_profile, result, finish, *, finished_at=None):
     for task, key, fingerprint, doc in items:
         post_id = doc["id"]
         outcome, message = "failed", "평가 실행 확인 필요"
@@ -599,7 +619,8 @@ def _complete(db, state, attempt, items, profile, fixed_profile, result, finish)
             saved = db.execute(
                 "SELECT status,attempt_id FROM fit_items WHERE post_id=? AND input_key=?", (post_id, key)
             ).fetchone()
-            if saved["attempt_id"] != attempt:
+            same_attempt = saved and saved["attempt_id"] == attempt
+            if not same_attempt:
                 outcome, message = "skipped", "다른 평가 실행에 연결됨"
             elif fit:
                 _save_fit(db, post_id, key, entry, fit)
@@ -622,21 +643,98 @@ def _complete(db, state, attempt, items, profile, fixed_profile, result, finish)
                     "UPDATE fit_items SET status=? WHERE post_id=? AND input_key=?",
                     ("failed" if result is not None else "uncertain", post_id, key),
                 )
-            if result is not None and saved["status"] in {"running", "uncertain"}:
+            if result is not None and same_attempt and saved["status"] in {"running", "uncertain"}:
                 measured = {k: result.get(k) for k in COUNTERS}
                 db.execute(
                     """UPDATE fit_attempts SET successful=coalesce(successful,0)+?,
-                    failed=coalesce(failed,0)+?,submitted=coalesce(?,submitted),metrics=?,
-                    elapsed_seconds=coalesce(elapsed_seconds,?-started) WHERE attempt_id=?""",
+                    failed=coalesce(failed,0)+?,submitted=CASE WHEN metrics IS NULL THEN coalesce(?,submitted) ELSE submitted END,
+                    metrics=coalesce(metrics,?),elapsed_seconds=coalesce(elapsed_seconds,max(0,?-started)) WHERE attempt_id=?""",
                     (int(fit is not None), int(fit is None), result.get("submitted"),
-                     json.dumps(measured), time.time(), attempt),
+                     json.dumps(measured), finished_at if finished_at is not None else time.time(), attempt),
                 )
         finish(task, outcome, message)
 
 
+@contextmanager
+def _finished_receipt(directory, attempt):
+    with ExitStack() as handles:
+        try:
+            guard = handles.enter_context((directory / (attempt + ".lock")).open("rb"))
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (directory / (attempt + ".json")).open(encoding="utf-8") as receipt:
+                result = json.load(receipt)
+                finished_at = os.fstat(receipt.fileno()).st_mtime
+        except (OSError, ValueError):
+            yield None
+        else:
+            yield (result, finished_at) if isinstance(result, dict) else None
+
+
+def reconcile_finished_attempts(jobs_path, state_path, *, profile=None):
+    """Finish abandoned current inputs from final receipts and return the settled post IDs."""
+    directory = Path(str(Path(jobs_path).resolve()) + ".fit-runs")
+    settled = set()
+    if not directory.is_dir():
+        return settled
+
+    def finish(post_id, status, message):
+        if status in ("done", "failed"):
+            settled.add(post_id)
+
+    fixed = profile is not None
+    pending = """FROM fit_items JOIN fit_current USING(post_id,input_key)
+                 WHERE status IN ('running','uncertain') AND attempt_id IS NOT NULL"""
+    with closing(_db(state_path)) as state:
+        queued = {}
+        if _exists(state, "refresh_work"):
+            for work_id, post_id in state.execute(
+                    "SELECT id,post_id FROM refresh_work WHERE kind='fit' AND status IN ('queued','running')"):
+                queued.setdefault(post_id, []).append(str(work_id))
+        for path in (jobs_path, state_path):
+            with closing(_db(path)) as db:
+                if not _exists(db, "fit_items"):
+                    continue
+                for (attempt,) in db.execute("SELECT DISTINCT attempt_id " + pending).fetchall():
+                    with _finished_receipt(directory, attempt) as finished:
+                        if finished is None:
+                            continue
+                        result, finished_at = finished
+                        # Ownership and status may have changed before this lock was acquired.
+                        rows = db.execute("SELECT post_id,input_key " + pending + " AND attempt_id=?", (attempt,)).fetchall()
+                        for post_id, key in rows:
+                            if post_id in queued and db.execute("""SELECT 1 FROM fit_watches WHERE attempt_id=?
+                                    AND work_id IN (SELECT value FROM json_each(?))""",
+                                    (attempt, json.dumps(queued[post_id]))).fetchone():
+                                continue  # A dashboard subscriber will complete its original work item.
+                            try:
+                                row = _post(db, post_id)
+                                if not row:
+                                    continue
+                                document = json.loads(row["document"])
+                                jd = jd_input(document)
+                            except (AttributeError, KeyError, TypeError, ValueError):
+                                continue
+                            version = stable_hash(jd)
+                            answers, revision = _answer_facts(state, post_id, version)
+                            if profile is None:
+                                profile = read_profile()
+                            if _versioned_key(db, document, profile, answers) != key:
+                                continue
+                            doc = dict(id=post_id, version=version, **jd)
+                            verified = result
+                            if answers:
+                                doc.update(answer_facts=answers, answer_revision=revision)
+                                verified = fit_hermes.private_receipt(result, profile, doc)
+                                if type(result.get("submitted")) is int:
+                                    verified["submitted"] = result["submitted"]
+                            item = (post_id, key, row["fingerprint"], doc)
+                            _complete(db, state, attempt, [item], profile, fixed, verified, finish, finished_at=finished_at)
+    return settled
+
+
 def refresh_fit_tasks(
     jobs_path, state_path, tasks, finish, *, profile=None, runner=None, batch_size=None, concurrency=None,
-    poster_ids=None,
+    poster_ids=None, deadline=None,
 ):
     from poster_review import prepare_post
 
@@ -649,6 +747,34 @@ def refresh_fit_tasks(
         raise ValueError("FIT_BATCH_SIZE must be 1..5 and FIT_CONCURRENCY must be 1..4")
     directory = Path(str(Path(jobs_path).resolve()) + ".fit-runs")
     directory.mkdir(mode=0o700, exist_ok=True)
+    def ready_to_evaluate(task):
+        if task["post_id"] > 0 and (poster_ids is None or task["post_id"] in poster_ids):
+            try:
+                reason = prepare_post(jobs_path, state_path, task["post_id"],
+                                      check_official=task.get("source_status") != "done")
+            except (OSError, ValueError):
+                finish(task, "failed", "채용 포스터의 원문을 준비하지 못했습니다.")
+                return False
+            if reason:
+                finish(task, "skipped", reason)
+                return False
+        return True
+
+    if deadline is not None:
+        # OCR can wait on an image lock, downloads or Tesseract. Its timer belongs to
+        # the scheduled CLI thread; model batches below retain their configured concurrency.
+        prepared = []
+        for task in tasks:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                with scheduled_time.before(deadline):
+                    if ready_to_evaluate(task):
+                        prepared.append(task)
+            except scheduled_time.BudgetExpired:
+                finish(task, "skipped", "이번 정기 실행의 포스터 확인 시간이 끝났습니다.")
+                break
+        tasks = prepared
     groups = [(path, [task for task in tasks if (task["post_id"] > 0) == positive])
               for positive, path in ((True, jobs_path), (False, state_path))]
 
@@ -656,22 +782,11 @@ def refresh_fit_tasks(
         path, group = work
         while group:
             batch, group = group[:size], group[size:]
-            ready = []
-            for task in batch:
-                reason = ""
-                if task["post_id"] > 0 and (poster_ids is None or task["post_id"] in poster_ids):
-                    try:
-                        reason = prepare_post(jobs_path, state_path, task["post_id"],
-                                              check_official=task.get("source_status") != "done")
-                    except (OSError, ValueError):
-                        finish(task, "failed", "채용 포스터의 원문을 준비하지 못했습니다.")
-                        continue
-                if reason:
-                    finish(task, "skipped", reason)
-                else:
-                    ready.append(task)
+            ready = batch if deadline is not None else [task for task in batch if ready_to_evaluate(task)]
             if ready:
-                pending = _batch(path, state_path, ready, profile, fixed, runner, slots, directory, finish)
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
+                pending = _batch(path, state_path, ready, profile, fixed, runner, slots, directory, finish, deadline)
                 group = pending + group
 
     if slots == 1:
@@ -683,7 +798,7 @@ def refresh_fit_tasks(
             list(pool.map(run_batch, batches))
 
 
-def verify_openings(documents, *, fetch_page=None, fetch=None):
+def verify_openings(documents, *, fetch_page=None, fetch=None, deadline=None):
     """Resolve missing routing facts against the same role, without inferring an apply URL."""
     from collect_jobs import JOB_CATEGORIES, application_link, request_json
     from job_sources import fetch_posting, linked_job_locator, source_locator
@@ -692,7 +807,13 @@ def verify_openings(documents, *, fetch_page=None, fetch=None):
 
     def verify_official(doc, locator):
         try:
-            posting = fetch_posting(locator, fetch or fetch_public, time.monotonic() + 6, previous=doc)
+            stop = time.monotonic() + 6
+            if deadline is not None:
+                if time.monotonic() >= deadline:
+                    return None
+                stop = min(stop, deadline)
+            with scheduled_time.before(deadline):
+                posting = fetch_posting(locator, fetch or fetch_public, stop, previous=doc)
             facts = _external_facts(doc, posting)
             view = deadline_view(facts, datetime.now(timezone.utc))
             if view["is_expired"]:
@@ -700,7 +821,7 @@ def verify_openings(documents, *, fetch_page=None, fetch=None):
             apply = (application_link(posting.body, "지원하기")
                      or application_link(posting.body, "지원하러가기") or doc.get("apply_url"))
             return "open", checked_link(apply), view["label"]
-        except (OSError, ValueError, TypeError, KeyError):
+        except (scheduled_time.BudgetExpired, OSError, ValueError, TypeError, KeyError):
             return None
 
     groups = {}
@@ -715,9 +836,10 @@ def verify_openings(documents, *, fetch_page=None, fetch=None):
             result[doc["id"]] = verified
     if groups:
         try:
-            posts, _ = (fetch_page or request_json)(include_url(groups))
+            with scheduled_time.before(deadline):
+                posts, _ = (fetch_page or request_json)(include_url(groups))
             matched = checked_inthiswork_posts(posts, {i: s[0] for i, s in groups.items()}, strict=False)
-        except (OSError, ValueError, TypeError, KeyError):
+        except (scheduled_time.BudgetExpired, OSError, ValueError, TypeError, KeyError):
             return result
         for i, doc in matched.items():
             view = availability(doc)
@@ -787,7 +909,8 @@ def scheduled_review(
     runner=None,
     dashboard_url=None,
     ids=None,
-    verifier=verify_openings,
+    verifier=None,
+    deadline=None,
 ):
     from poster_review import hold_reason
 
@@ -807,14 +930,20 @@ def scheduled_review(
             target_ids, poster_ids = _scheduled_targets(db, state_path, execution_id)
         else:
             target_ids, poster_ids = list(dict.fromkeys(ids))[:100], None
-        db.execute(
-            "UPDATE fit_delivery SET attempted_at=? WHERE post_id IN (SELECT value FROM json_each(?))",
-            (time.time(), json.dumps(target_ids)),
-        )
+    settled = reconcile_finished_attempts(jobs_path, state_path, profile=profile if explicit else None)
     tasks = [dict(id=f"cron:{execution_id}:{post_id}", post_id=post_id, version="") for post_id in target_ids]
+    completed = settled.intersection(target_ids)
+    completed_lock = Lock()
+
+    def finished(task, status, message):
+        with completed_lock:
+            completed.add(task["post_id"])
+
+    verification_end = None if deadline is None else deadline - scheduled_time.PUBLISH_SECONDS
+    fit_end = None if deadline is None else verification_end - scheduled_time.VERIFY_SECONDS
     refresh_fit_tasks(
-        jobs_path, state_path, tasks, lambda *args: None, profile=profile if explicit else None, runner=runner,
-        poster_ids=poster_ids,
+        jobs_path, state_path, [task for task in tasks if task["post_id"] not in settled], finished,
+        profile=profile if explicit else None, runner=runner, poster_ids=poster_ids, deadline=fit_end,
     )
     # Network verification runs outside SQLite write locks. The fingerprint is checked again before delivery.
     docs, versions = [], {}
@@ -826,7 +955,15 @@ def scheduled_review(
             if row["decision"] != "exclude" and _facts(state, doc)[0] == "unknown" and read_fit(row):
                 docs.append(doc)
                 versions[row["id"]] = row["fingerprint"]
-    checked = verifier(docs) if docs else {}
+    checked = {}
+    if docs and verifier is None:
+        checked = verify_openings(docs, deadline=verification_end)
+    elif docs:
+        try:
+            with scheduled_time.before(verification_end):
+                checked = verifier(docs)
+        except scheduled_time.BudgetExpired:
+            pass  # Unverified openings stay eligible for the next scheduled run.
     with closing(_db(jobs_path)) as db, closing(_db(state_path)) as state, state, db:
         db.execute("BEGIN IMMEDIATE")
         state.execute("BEGIN IMMEDIATE")
@@ -835,6 +972,10 @@ def scheduled_review(
             return "[SILENT]" if saved["delivered"] else saved["digest"]
         if db.execute("SELECT 1 FROM metadata WHERE key=?", ("fit_delivery:" + execution_id,)).fetchone():
             return "[SILENT]"
+        db.execute(
+            "UPDATE fit_delivery SET attempted_at=? WHERE post_id IN (SELECT value FROM json_each(?))",
+            (time.time(), json.dumps(sorted(completed))),
+        )
         reviews = []
         current = profile if explicit else read_profile()
         inactive = {r[0] for r in state.execute(
