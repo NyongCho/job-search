@@ -275,20 +275,46 @@ def validate_entry(entry, doc, profile):
 _UNRESTRICTED_EXPERIENCE = re.compile(
     r"(?:경력\s*[:：]\s*)?경력\s*[:：]?\s*무관(?:\s*\(\s*신입\s*(?:지원\s*)?가능\s*\))?"
 )
+_NO_EXPERIENCE_REQUIRED = re.compile(r"no (?:prior )?experience (?:is )?required\.?", re.I)
+_NO_EXPERIENCE_LABEL = re.compile(r"(?:(?:최소|선행|사전|관련)\s*)?경력\s*(?:요건\s*)?(?:무관|없음|불필요)")
 _MONTH_FIELDS = {"months", "required_months"}
 _UPPER_MONTH_FIELDS = {"max_months", "maximum_months", "max_months_exclusive"}
 
 
+def _english_experience_notice(lines, index, field):
+    if _NO_EXPERIENCE_REQUIRED.fullmatch(field):
+        return True
+    if field.casefold() != "no experience":
+        return False
+    # The source qualifications block has an optional Education field before Experience / Background.
+    context = lines[max(0, index - 4):index]
+    if not all(isinstance(line, str) for line in context):
+        return False
+    before = [line.strip().removesuffix(":").casefold() for line in context]
+    return (before[-2:] == ["qualifications", "experience / background"] or
+            len(before) == 4 and before[:2] == ["qualifications", "education"]
+            and bool(before[2]) and before[3] == "experience / background")
+
+
 def _experience_notice(item, lines, profile):
     """A fully quoted JD field declaring no experience restriction carries no points."""
+    if item.get("status") == "unknown":
+        return False  # Keep the original evidence-checked hold.
     refs, quotes, ids = item.get("evidence_lines"), item.get("quotes"), item.get("profile_ids")
-    if (item.get("category") != "required" or item.get("status") != "met" or not isinstance(refs, list)
-            or len(refs) != 1 or type(refs[0]) is not int or not 1 <= refs[0] <= len(lines)
+    if (not isinstance(refs, list) or len(refs) != 1 or type(refs[0]) is not int or not 1 <= refs[0] <= len(lines)
             or not isinstance(ids, list) or any(not isinstance(i, str) or i not in profile for i in ids)):
         return False
     line = lines[refs[0] - 1]
     field = re.sub(r"^\s*[•·-]?\s*", "", line).strip()
-    if (quotes != [line] and quotes != [field]) or not _UNRESTRICTED_EXPERIENCE.fullmatch(field):
+    claimed_met = item.get("category") == "required" and item.get("status") == "met"
+    if _english_experience_notice(lines, refs[0] - 1, field):
+        if quotes != [line]:
+            raise ValueError("JD 인용문 불일치")
+        label = _string(item.get("label"), "label")
+        if not claimed_met or not (label.casefold() == "no experience" or _NO_EXPERIENCE_REQUIRED.fullmatch(label)
+                                   or _NO_EXPERIENCE_LABEL.fullmatch(label) or _UNRESTRICTED_EXPERIENCE.fullmatch(label)):
+            raise ValueError("경력 제한이 없다는 안내는 개인 자격의 근거가 아닙니다.")
+    elif not claimed_met or (quotes != [line] and quotes != [field]) or not _UNRESTRICTED_EXPERIENCE.fullmatch(field):
         return False
     _criterion(item, len(lines))
     return True

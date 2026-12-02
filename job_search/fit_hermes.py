@@ -48,6 +48,8 @@ RESPONSE_FORMAT = """tenure는 모든 지원자에게 필수인 명시적 최소
 months(근거로 확인한 관련 경력 개월, 0 이상 정수), required_months(최소 개월, 양의 정수)를 직접 넣는다.
 경력이 0개월이라는 직접 근거가 있을 때만 0을 쓴다. 기간을 모르면 status="unknown"으로 하고 두 개월 필드는 생략한다.
 신입 또는 경력 중 하나로 지원 가능하거나 경력 무관이면 경력자 기준을 공통 최소 연차로 만들지 않는다.
+"No experience required"나 자격 표의 경력란에 적힌 "No Experience"처럼 최소 경력이 없다는 안내는 점수 항목에서 생략한다.
+무경력자만 지원 가능하다는 제한이 명시됐다면 해당 제한을 별도로 확인한다.
 우대 기간·상한·범위는 JD의 조건 그대로 일반 status로 평가한다. 자료로 판단할 수 없으면 unknown으로 남긴다.
 tenure 이외에는 months나 required_months를 넣지 않는다. profile_ids에는 입력에 실제로 있는 ID만 넣고,
 공고에 명시된 요건을 지원자 자료로 판단할 수 없을 때만 unknown을 쓴다. 비울 수 있는 것은 profile_ids다.
