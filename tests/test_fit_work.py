@@ -212,6 +212,175 @@ class FitWorkTests(unittest.TestCase):
         docs = jobs.get_posts(self.path, range(1, 7))
         self.assertEqual([doc["fit_review"]["question"] for doc in docs], [existing, "", "", "", "", ""])
 
+    def test_unscoreable_tenure_preserves_jd_evidence_and_holds_the_score(self):
+        cases = {
+            1: ("required", None, 36, [], {}),
+            2: ("required", 0, 24, [], {}),
+            3: ("required", 12, 0, ["P1"], {"max_months": 24}),
+            4: ("preferred", 2, 12, ["P1"], {}),
+            5: ("required", 0, 36, ["P1"], {}),
+        }
+
+        def model(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            for doc, entry in zip(docs, result["entries"]):
+                category, months, required, refs, bounds = cases[doc["id"]]
+                item = entry["assessment"]["criteria"][0]
+                item.update(category=category, status="tenure", label="모델이 추정한 최소 연차",
+                            months=months, required_months=required,
+                            profile_ids=refs, evidence="근거 없는 기간 주장", **bounds)
+            return result
+
+        self.refresh(cases, model, profile={"P1": "해당 경력은 0개월."})
+        self.assertEqual([status for _, status, _ in self.saved], ["done"] * 5)
+        with sqlite3.connect(self.path) as db:
+            for post_id, raw, computed in db.execute("SELECT post_id,entry,fit FROM fit_items ORDER BY post_id"):
+                entry, fit = json.loads(raw), json.loads(computed)
+                item, = entry["assessment"]["criteria"]
+                self.assertEqual(item["quotes"], [f"직무{post_id} 필수 경험"])
+                self.assertEqual(item["profile_ids"], cases[post_id][3])
+                self.assertEqual(item["category"], cases[post_id][0])
+                if post_id == 5:
+                    self.assertEqual((item["months"], fit["score"]), (0, 0))
+                    continue
+                self.assertEqual(item["status"], "unknown")
+                self.assertIn(item["label"], item["quotes"][0])
+                self.assertTrue({"months", "required_months", "max_months"}.isdisjoint(item))
+                self.assertNotIn("근거 없는 기간 주장", item["evidence"])
+                self.assertIsNone(fit["score"])
+                if post_id in (1, 2):
+                    self.assertEqual(fit["question_owner"], "applicant")
+                    self.assertIn(item["quotes"][0], fit["question"])
+
+    def test_tenure_hold_keeps_only_independent_exclusions_and_does_not_score_a_ceiling(self):
+        posts = [posting(i, "<p>현장 경력 2년 이하</p><p>업무용 차량 운전면허 필수</p>") for i in range(10, 14)]
+        jobs.collect(self.path, lambda _: (posts, 1))
+
+        def model(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            for entry in result["entries"]:
+                review = entry["assessment"]
+                item = review["criteria"][0]
+                if entry["id"] <= 12:
+                    review["eligibility"] = "ineligible"
+                    entry["decision"] = "exclude"
+                    entry["reason"] = "연차가 부족합니다."
+                if entry["id"] in (11, 12):
+                    review["criteria"].append(dict(item, key="license", status="unmet", label="운전면허",
+                                                   quotes=["업무용 차량 운전면허 필수"], evidence_lines=[2]))
+                if entry["id"] == 11:
+                    entry["reason"] = "필수 운전면허가 없습니다."
+                item.update(status="tenure", months=8, required_months=24, comparison="maximum")
+            return result
+
+        self.refresh(range(10, 14), model, profile={"P1": "운전면허가 없습니다."})
+        rows = jobs.get_posts(self.path, range(10, 14))
+        self.assertEqual([r["decision"] for r in rows], ["needs_review", "exclude", "needs_review", "needs_review"])
+        self.assertEqual([r["fit_review"]["eligibility"] for r in rows], ["unknown", "ineligible", "unknown", "eligible"])
+        self.assertTrue(all(r["fit_review"]["score"] is None for r in rows))
+        self.assertTrue(all(r["fit_review"]["question_owner"] == "system" for r in rows))
+
+    def test_uncertain_tenure_still_rejects_wrong_job_quote_or_profile_reference(self):
+        def model(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            for entry in result["entries"]:
+                item = entry["assessment"]["criteria"][0]
+                item.update(status="tenure", months=None, required_months=12)
+                if entry["id"] == 1:
+                    item["quotes"] = ["다른 공고"]
+                elif entry["id"] == 2:
+                    item["profile_ids"] = ["A9999"]
+                else:
+                    entry["assessment"]["eligibility"] = "ineligible"
+                    del entry["decision"]
+            return result
+
+        self.refresh([1, 2, 3], model)
+        self.assertEqual([msg for _, _, msg in self.saved], ["JD 인용문 불일치", "경력 근거 불일치", "지원 판정 누락"])
+
+    def test_unrestricted_experience_notice_is_not_scored_or_credited_as_applicant_evidence(self):
+        texts = ["• 경력: 무관 (신입 지원 가능)", "경력: 경력 무관(신입 가능)", "경력 무관, 자격증 필수", "경력 무관", "경력 무관"]
+        posts = [posting(i, f"<p>{text}</p><p>필수 자격증</p>") for i, text in enumerate(texts, 10)]
+        jobs.collect(self.path, lambda _: (posts, 1))
+
+        def model(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            for doc, entry in zip(docs, result["entries"]):
+                first, = entry["assessment"]["criteria"]
+                first.update(quotes=[doc["lines"][0].lstrip("• ")], profile_ids=[])
+                if doc["id"] == 11:
+                    other = dict(first, status="unmet", key="license", label="필수 자격증", evidence_lines=[2],
+                                 quotes=["필수 자격증"], profile_ids=["P1"])
+                    entry["assessment"]["criteria"].append(other)
+                if doc["id"] == 12:
+                    first["quotes"] = ["경력 무관"]
+                if doc["id"] == 13:
+                    first["profile_ids"] = ["P999"]
+                if doc["id"] == 14:
+                    first["evidence_lines"] = [2]
+            return result
+
+        self.refresh(range(10, 15), model)
+        self.assertEqual([status for _, status, _ in self.saved], ["done", "done", "failed", "failed", "failed"])
+        notice, unmet = jobs.get_posts(self.path, [10, 11])
+        self.assertEqual(notice["fit_review"]["criteria"], [])
+        self.assertIsNone(notice["fit_review"]["score"])
+        self.assertEqual(unmet["fit_review"]["score"], 0)
+
+    def test_unknown_with_unused_month_fields_keeps_unknown_and_citations(self):
+        def model(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            entry, = result["entries"]
+            entry["assessment"]["question"] = "운영 경력이 몇 개월인가요?"
+            item, = entry["assessment"]["criteria"]
+            item.update(status="unknown", months=None, required_months=12)
+            return result
+        self.refresh([1], model)
+        self.assertEqual(self.saved[0][1], "done")
+        with sqlite3.connect(self.path) as db:
+            raw, = db.execute("SELECT entry FROM fit_items").fetchone()
+        item, = json.loads(raw)["assessment"]["criteria"]
+        self.assertEqual(item["status"], "unknown")
+        self.assertEqual((item["profile_ids"], item["quotes"]), (["P1"], ["직무1 필수 경험"]))
+        self.assertTrue({"months", "required_months"}.isdisjoint(item))
+        self.assertIsNone(jobs.get_posts(self.path, [1])[0]["fit_review"]["score"])
+
+    def test_failed_receipt_is_revalidated_only_for_the_same_inputs_and_counted_once(self):
+        receipts = {}
+
+        def old_model(attempt, profile, docs):
+            result = response(attempt, profile, docs)
+            for entry in result["entries"]:
+                entry["assessment"]["criteria"][0].update(status="tenure", months=None, required_months=24)
+            receipts[attempt] = result
+            return dict(result, entries=[])
+
+        self.refresh([1, 2, 3], old_model)
+        self.assertEqual([status for _, status, _ in self.saved], ["failed"] * 3)
+        attempt, = receipts
+        result = receipts[attempt]
+        result["entries"][1]["assessment"]["criteria"][0]["quotes"] = ["다른 공고"]
+        receipt = Path(str(self.path) + ".fit-runs") / (attempt + ".json")
+        self.fit.fit_hermes.atomic_json(receipt, result)
+        original = receipt.read_bytes()
+        self.collect(3, suffix=" · 다른 업무")
+        paid = []
+
+        def new_model(attempt, profile, docs):
+            paid.extend(doc["id"] for doc in docs)
+            return response(attempt, profile, docs)
+
+        self.refresh([1, 2, 3], new_model, group="retry")
+        self.refresh([1, 2, 3], new_model, group="again")
+        self.assertEqual(paid, [2, 3])
+        self.assertEqual(receipt.read_bytes(), original)
+        with sqlite3.connect(self.path) as db:
+            saved, = db.execute("SELECT attempt_id FROM fit_items JOIN fit_current USING(post_id,input_key) "
+                                "WHERE post_id=1 AND status='done'").fetchone()
+            self.assertEqual(saved, attempt)
+            self.assertEqual(db.execute("SELECT count(*) FROM fit_attempts").fetchone()[0], 2)
+        self.assertIsNone(jobs.get_posts(self.path, [1])[0]["fit_review"]["score"])
+
     def test_partial_batch_retries_only_missing_or_foreign_evidence(self):
         self.fit.migrate(self.path, self.state, profile=self.profile)
 

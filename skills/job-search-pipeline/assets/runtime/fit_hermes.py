@@ -43,9 +43,20 @@ ROUTING = """assessment.question_owner는 답할 주체(applicant/employer/syste
 """
 
 
+# Serialization examples clarify the existing rubric without invalidating scored reviews.
+RESPONSE_FORMAT = """tenure는 모든 지원자에게 필수인 명시적 최소 기간에만 쓴다. 이때 criterion 안에
+months(근거로 확인한 관련 경력 개월, 0 이상 정수), required_months(최소 개월, 양의 정수)를 직접 넣는다.
+경력이 0개월이라는 직접 근거가 있을 때만 0을 쓴다. 기간을 모르면 status="unknown"으로 하고 두 개월 필드는 생략한다.
+신입 또는 경력 중 하나로 지원 가능하거나 경력 무관이면 경력자 기준을 공통 최소 연차로 만들지 않는다.
+우대 기간·상한·범위는 JD의 조건 그대로 일반 status로 평가한다. 자료로 판단할 수 없으면 unknown으로 남긴다.
+tenure 이외에는 months나 required_months를 넣지 않는다. profile_ids에는 입력에 실제로 있는 ID만 넣고,
+근거가 전혀 없으면 빈 배열과 unknown을 쓴다. 모르는 필수 경험은 지원자에게 물을 구체적인 질문도 쓴다.
+"""
+
+
 def prompt(profile, docs):
     payload = {"facts": profile, "jobs": [{**doc, "lines": list(enumerate(doc["lines"], 1))} for doc in docs]}
-    return PROMPT + ROUTING + json.dumps(payload, ensure_ascii=False)
+    return PROMPT + ROUTING + RESPONSE_FORMAT + json.dumps(payload, ensure_ascii=False)
 
 
 def atomic_json(path, data):

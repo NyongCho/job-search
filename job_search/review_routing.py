@@ -117,6 +117,11 @@ def _unresolved(doc, decision, fit, reason, is_open, evaluation_error):
     if fit and not fit.get("complete"):
         return _result("hold", "직무와 요건을 평가할 공고 본문이 불완전해요.")
     if evaluation_error:
+        if not poster:
+            from .poster_review import hold_reason
+            # The current JD may still need source preparation after an older fit failed.
+            if prerequisite := hold_reason(doc):
+                return _result("hold", prerequisite)
         return _result("hold", EVALUATION_ERROR)
 
     if fit:
