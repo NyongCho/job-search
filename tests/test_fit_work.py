@@ -328,6 +328,48 @@ class FitWorkTests(unittest.TestCase):
         self.assertIsNone(notice["fit_review"]["score"])
         self.assertEqual(unmet["fit_review"]["score"], 0)
 
+    def test_english_experience_notice_needs_a_full_declaration_or_its_source_field(self):
+        template = ["QUALIFICATIONS", "Education", "Associates Degree", "Experience / Background"]
+        def assess(lines, *, quote=None, label="선행 경력 불필요", ids=(), ref=None, category="required", status="met"):
+            doc = dict(id=1, version="jd", lines=lines)
+            receipt = response("test", self.profile, [doc])
+            first, = receipt["entries"][0]["assessment"]["criteria"]
+            receipt["entries"][0]["assessment"]["question"] = "관련 경력을 확인할 수 있나요?"
+            first.update(category=category, status=status, label=label, evidence_lines=[len(lines) if ref is None else ref],
+                         quotes=[lines[-1] if quote is None else quote], profile_ids=list(ids))
+            return self.fit._assess_result(receipt, doc, self.profile)[1]
+
+        for lines, label in [
+            (template + ["No Experience"], "선행 경력 불필요"),
+            (["Qualifications", "Experience / Background", "No Experience"], "최소 경력 없음"),
+            (["No experience required."], "경력 무관"),
+            (["No prior experience is required"], "No prior experience required"),
+        ]:
+            with self.subTest(lines=lines):
+                fit = assess(lines, label=label)
+                self.assertEqual(fit["criteria"], [])
+                self.assertIsNone(fit["score"])
+
+        held = assess(template + ["No Experience"], status="unknown")
+        self.assertEqual([item["status"] for item in held["criteria"]], ["unknown"])
+        self.assertIsNone(held["score"])
+
+        for lines, overrides in [
+            (["No Experience"], {}),
+            (["Disqualifications", "Experience / Background", "No Experience"], {}),
+            (["Qualifications", "Maximum experience", "No Experience"], {}),
+            (template + ["Only applicants with no experience are eligible."], {}),
+            (template + ["No experience required for training, 2 years required for hiring."],
+             {"quote": "No experience required"}),
+            (template + ["No Experience"], {"ref": len(template)}),
+            (template + ["No Experience"], {"ids": ["P999"]}),
+            (template + ["No Experience"], {"ids": ["P1"], "quote": "Experience"}),
+            (template + ["No Experience"], {"ids": ["P1"], "label": "설비 설계 경험 보유"}),
+            (template + ["No Experience"], {"ids": ["P1"], "category": "work"}),
+        ]:
+            with self.subTest(lines=lines, overrides=overrides), self.assertRaises(ValueError):
+                assess(lines, **overrides)
+
     def test_unknown_with_unused_month_fields_keeps_unknown_and_citations(self):
         def model(attempt, profile, docs):
             result = response(attempt, profile, docs)
