@@ -9,6 +9,7 @@
 /deployment.json
 /hermes_job_prompt.txt
 /company_research.json
+/company_research.json.lock
 **/instance.json
 *.sqlite
 *.sqlite-*

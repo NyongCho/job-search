@@ -6,6 +6,32 @@ const test = require('node:test');
 const path = require('node:path');
 const script = fs.readFileSync(path.join(__dirname, '../job_search/static/dashboard.js'), 'utf8');
 
+test('refresh replaces company research in an already open job detail', () => {
+  const old = {nodeType: 3, nodeValue: '미확인', isEqualNode() { return false; }};
+  const fresh = {nodeType: 3, nodeValue: '잡플래닛 4.1'};
+  const shared = {dataset: {}, querySelectorAll() { return []; },
+    setAttribute() {}, getAttribute() {}, isEqualNode() { return true; }};
+  let mounted = false;
+  function screen(current) {
+    return {querySelector(key) {
+      if (key === '#job-detail') return shared;
+      if (key === '#job-list') return {dataset: {page: '1'}};
+      if (key === '[data-dashboard]') return {dataset: {runs: '[]', activity: 'null'}};
+      if (!mounted) return null;
+      return ['#review-answers', '.jd-section', '.back-link', '#deadline-dialog', '#deadline-edit'].includes(key) ? shared : null;
+    }, querySelectorAll(key) { return key === '#company-review' ? [current] : []; }};
+  }
+  const context = vm.createContext({
+    document: screen(old), DOMParser: class { parseFromString() { return screen(fresh); } },
+    Node: {ELEMENT_NODE: 1}, URL, location: {href: 'https://dashboard.example/jobs/1'},
+    window: {addEventListener() {}}, setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  mounted = true;
+  vm.runInContext('syncList = () => {}; scrollWired = true; applySnapshot("");', context);
+  assert.equal(old.nodeValue, '잡플래닛 4.1');
+});
+
 test('applying a list order starts at the top and returning from detail restores the list', () => {
   const positions = new Map([['job-list:recommended:deadline::1', '{"list":600,"page":0}']]);
   function open(detail, navigation = 'navigate') {

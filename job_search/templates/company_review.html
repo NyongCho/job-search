@@ -2,7 +2,11 @@
 <section id="company-review" class="company-review-card" aria-labelledby="company-review-heading">
   <div class="company-review-header">
     <h3 id="company-review-heading">기업 리뷰 <span>잡플래닛</span></h3>
-    {% if review and review.jobplanet_url %}<a class="review-source-link" href="{{ review.jobplanet_url }}" target="_blank" rel="noopener noreferrer">잡플래닛에서 보기 <span aria-hidden="true">↗</span></a>{% endif %}
+    {% if review and review.jobplanet_url %}
+      <a class="review-source-link" href="{{ review.jobplanet_url }}" target="_blank" rel="noopener noreferrer">잡플래닛에서 보기 <span aria-hidden="true">↗</span></a>
+    {% else %}
+      <a class="review-source-link" href="https://www.jobplanet.co.kr/search/companies?{{ {'query': detail.company}|urlencode }}" target="_blank" rel="noopener noreferrer">잡플래닛에서 기업 검색 <span aria-hidden="true">↗</span></a>
+    {% endif %}
   </div>
   {% if review %}
     <div class="company-review-meta">{{ review.name }} · 조사일 <time datetime="{{ review.checked_on }}">{{ review.checked_on }}</time></div>
@@ -11,17 +15,26 @@
         <div class="review-overall"><span aria-hidden="true">★</span><strong>{{ '%.1f'|format(review.rating) }}</strong><span>/ 5</span></div>
         <div class="review-count">리뷰 {{ review.review_count }}건{% if review.review_count < 10 %}<span class="sample-hint">표본 적음</span>{% endif %}</div>
       </div>
-      <dl class="review-metrics"><div><dt>복지·급여</dt><dd>{{ '%.1f'|format(review.benefits_rating) }}</dd></div><div><dt>워라밸</dt><dd>{{ '%.1f'|format(review.work_life_rating) }}</dd></div></dl>
-      <div class="review-summary"><h4>긍정적인 의견</h4><p>{{ review.pros }}</p><h4>아쉬운 의견</h4><p>{{ review.cons }}</p></div>
+      {% if review.benefits_rating is not none or review.work_life_rating is not none %}
+      <dl class="review-metrics">
+        {% if review.benefits_rating is not none %}<div><dt>복지·급여</dt><dd>{{ '%.1f'|format(review.benefits_rating) }}</dd></div>{% endif %}
+        {% if review.work_life_rating is not none %}<div><dt>워라밸</dt><dd>{{ '%.1f'|format(review.work_life_rating) }}</dd></div>{% endif %}
+      </dl>
+      {% endif %}
+      {% if review.pros or review.cons %}
+      <div class="review-summary">
+        {% if review.pros %}<h4>긍정적인 의견</h4><p>{{ review.pros }}</p>{% endif %}
+        {% if review.cons %}<h4>아쉬운 의견</h4><p>{{ review.cons }}</p>{% endif %}
+      </div>
+      {% endif %}
     {% elif review.status == 'no_reviews' %}
       <p class="review-empty-title">등록된 리뷰 없음</p>
     {% else %}
       <p class="review-empty-title">동일 기업 확인 불가</p>
     {% endif %}
     {% if review.caveat %}<p class="review-caveat">{{ review.caveat }}</p>{% endif %}
-    <p class="review-method">{% if review.latest_review_month %}확인한 최신 리뷰 {{ review.latest_review_month }} · {% endif %}조사일 기준 스냅샷이며 자동 갱신되지 않습니다.{% if review.status == 'reviewed' %} 평점은 전체 기간 누적, 요약은 최근 확인한 직원 리뷰의 의견입니다. 실제 지원팀·고용 형태와 다를 수 있습니다.{% endif %}</p>
+    {% if review.status == 'reviewed' %}<p class="review-method">{% if review.latest_review_month %}확인한 최신 리뷰 {{ review.latest_review_month }} · {% endif %}평점은 조사일에 확인한 전체 기간 누적 점수입니다.{% if review.pros or review.cons %} 요약은 최근 확인한 직원 리뷰의 의견입니다. 실제 지원팀·고용 형태와 다를 수 있습니다.{% endif %}</p>{% endif %}
   {% else %}
-    <p class="review-empty-title">아직 조사한 기업 정보가 없어요</p>
-    <p class="review-method">조사한 기업의 공고를 선택하면 평점·리뷰 요약과 원문 링크를 볼 수 있어요.</p>
+    <p class="review-empty-title">아직 확인한 잡플래닛 평점이 없어요.</p>
   {% endif %}
 </section>
