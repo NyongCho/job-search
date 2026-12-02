@@ -209,7 +209,7 @@ def jd_input(doc):
 
 
 def validate_entry(entry, doc, profile):
-    if entry.get("version") != doc["version"] or type(entry.get("id")) is not int:
+    if entry.get("version") != doc["version"] or type(entry.get("id")) is not int or entry["id"] != doc["id"]:
         raise ValueError("JD 버전 불일치")
     if entry.get("decision") not in {"recommend", "needs_review", "exclude"}:
         raise ValueError("지원 판정 누락")
@@ -272,9 +272,115 @@ def validate_entry(entry, doc, profile):
     return fit
 
 
+_UNRESTRICTED_EXPERIENCE = re.compile(
+    r"(?:경력\s*[:：]\s*)?경력\s*[:：]?\s*무관(?:\s*\(\s*신입\s*(?:지원\s*)?가능\s*\))?"
+)
+_MONTH_FIELDS = {"months", "required_months"}
+_UPPER_MONTH_FIELDS = {"max_months", "maximum_months", "max_months_exclusive"}
+
+
+def _experience_notice(item, lines, profile):
+    """A fully quoted JD field declaring no experience restriction carries no points."""
+    refs, quotes, ids = item.get("evidence_lines"), item.get("quotes"), item.get("profile_ids")
+    if (item.get("category") != "required" or item.get("status") != "met" or not isinstance(refs, list)
+            or len(refs) != 1 or type(refs[0]) is not int or not 1 <= refs[0] <= len(lines)
+            or not isinstance(ids, list) or any(not isinstance(i, str) or i not in profile for i in ids)):
+        return False
+    line = lines[refs[0] - 1]
+    field = re.sub(r"^\s*[•·-]?\s*", "", line).strip()
+    if (quotes != [line] and quotes != [field]) or not _UNRESTRICTED_EXPERIENCE.fullmatch(field):
+        return False
+    _criterion(item, len(lines))
+    return True
+
+
+def _model_criterion(item, required_keys):
+    """Return the model criterion and, when tenure cannot be scored, a grounded question subject."""
+    status, category = item.get("status"), item.get("category")
+    if status == "unknown" and _MONTH_FIELDS.intersection(item):
+        return {k: v for k, v in item.items() if k not in _MONTH_FIELDS}, None
+    if status != "tenure" or category not in ("required", "preferred"):
+        return item, None
+
+    months, minimum = item.get("months"), item.get("required_months")
+    if any(n is not None and (type(n) is not int or n < 0) for n in (months, minimum)):
+        raise ValueError("Invalid fit tenure months or required_months")
+    # A preferred repetition of the same required minimum is deduplicated by the scoring rubric.
+    required = category == "required" or item.get("key") in required_keys
+    minimum_only = not _UPPER_MONTH_FIELDS.intersection(item) and item.get("comparison") in (None, "at_least", ">=")
+    lower_bound = required and minimum is not None and minimum > 0 and minimum_only
+    if lower_bound and months is not None and item.get("profile_ids") != []:
+        return item, None
+
+    quotes = item.get("quotes")
+    if not isinstance(quotes, list) or not quotes or not isinstance(quotes[0], str):
+        raise ValueError("JD 인용문 불일치")
+    label = _string(item.get("label"), "label")
+    numeric_fields = _MONTH_FIELDS | _UPPER_MONTH_FIELDS | {"comparison"}
+    safe = {k: v for k, v in item.items() if k not in numeric_fields}
+    safe.update(label=label if label in quotes[0] else quotes[0], status="unknown",
+                evidence="관련 경력 기간과 공고의 연차 조건을 대조할 수 없습니다.")
+    # Empty subject holds an ambiguous threshold for review. A known minimum permits a duration question.
+    return safe, quotes[0] if lower_bound else ""
+
+
+def _separate_exclusion(item, reason):
+    if item.get("category") != "required" or item.get("status") != "unmet" or not item.get("profile_ids"):
+        return False
+    # Keep an exclusion on replay only when the stated reason also cites a distinct JD eligibility constraint.
+    constraints = ("학력", "전공", "학위", "학사", "석사", "박사", "졸업", "재학", "면허", "자격증", "비자", "국적", "병역")
+    quotes = item.get("quotes")
+    return isinstance(quotes, list) and any(
+        term in reason and any(isinstance(q, str) and term in q for q in quotes) for term in constraints
+    )
+
+
+def assess_model_entry(entry, doc, profile):
+    """Normalize model-only response shapes and strictly validate the resulting entry."""
+    assessment = entry.get("assessment")
+    if not isinstance(assessment, dict) or not isinstance(assessment.get("criteria"), list):
+        raise ValueError("Invalid fit assessment or criteria")
+    items = assessment["criteria"]
+    if any(not isinstance(item, dict) for item in items):
+        raise ValueError("Invalid fit criterion")
+    required_keys = {c.get("key") for c in items if c.get("category") == "required" and c.get("status") == "tenure"}
+    criteria, unknown = [], []
+    for item in items:
+        if _experience_notice(item, doc["lines"], profile):
+            continue
+        criterion, subject = _model_criterion(item, required_keys)
+        criteria.append(criterion)
+        if subject is not None:
+            unknown.append(subject)
+    assessment = {**assessment, "criteria": criteria}
+    entry = {**entry, "assessment": assessment}
+    if not unknown:
+        return entry, validate_entry(entry, doc, profile)
+    if assessment.get("question") in (None, "") and assessment.get("question_owner") in (None, "applicant"):
+        quote = next((q for q in unknown if q), None)
+        if quote:
+            subject = " ".join(quote.split())
+            assessment.update(question=f"공고의 ‘{subject}’ 요건과 관련한 경력 기간은 몇 개월인가요?",
+                              question_owner="applicant")
+        else:
+            assessment["question_owner"] = "system"
+
+    # Validate IDs, quotes and the model's original decision before revising its routing.
+    fit = validate_entry(entry, doc, profile)
+    excluded = entry["decision"] == "exclude" or assessment["eligibility"] == "ineligible"
+    if excluded and not any(_separate_exclusion(c, entry["reason"]) for c in criteria):
+        entry["decision"] = "needs_review"
+        assessment["eligibility"] = "unknown"
+        fit = validate_entry(entry, doc, profile)
+        excluded = False
+    if not excluded:
+        entry["reason"] = "공고의 연차 조건과 관련 경력 기간을 확인해야 합니다."
+    return entry, fit
+
+
 def private_answer_entry(entry, profile, doc):
     """Keep verified JD text and structured judgments from an answer-based evaluation."""
-    fit = validate_entry(entry, doc, {**profile, **doc["answer_facts"]})
+    entry, fit = assess_model_entry(entry, doc, {**profile, **doc["answer_facts"]})
     assessment = {k: fit[k] for k in ("version", "complete", "preference", "eligibility")}
     criteria, labels, keys = [], [], {}
     for item in entry["assessment"]["criteria"]:
