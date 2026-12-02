@@ -17,6 +17,9 @@ from tests.test_deadline_sources import next_page
 from tests.test_collect_jobs import posting
 
 
+WORKER_TIMEOUT = 60  # Deadlock guard for event-driven worker tests.
+
+
 class RefreshSourceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -69,7 +72,6 @@ class RefreshSourceTests(unittest.TestCase):
         return refresh_logo_task(self.jobs, self.state, task, finish or self.finish, fetch=fetch)
 
     def test_shared_board_is_read_once_across_worker_claims_and_again_for_a_new_click(self):
-        from functools import partial
         from job_search import refresh_sources, refresh_worker
         from tests.test_deadline_sources import ascent_page
 
@@ -80,6 +82,8 @@ class RefreshSourceTests(unittest.TestCase):
             self.update_document(i, source="ascent", source_job_id=str(i), title=f"회사｜개발자{i}", url=url)
         calls = []
         deadline = ""
+        progress = threading.Condition()
+        claims = {}
 
         def fetch(requested, **_):
             self.assertEqual(requested, url)
@@ -87,24 +91,37 @@ class RefreshSourceTests(unittest.TestCase):
             roles = [dict(id=i, title=f"개발자{i}", conditions=[deadline]) for i in ids]
             return url, ascent_page(roles, "회사").encode(), "text/html"
 
+        def deadlines(jobs, state, tasks, finish):
+            run = tasks[0]["run_id"]
+            with progress:
+                claims[run] = claims.get(run, 0) + 1
+                progress.notify_all()
+                self.assertTrue(progress.wait_for(lambda: claims[run] >= 2, WORKER_TIMEOUT),
+                                "a second worker never claimed this run")
+            return refresh_sources.refresh_deadlines(jobs, state, tasks, finish, fetch=fetch)
+
         def skip(jobs, state, tasks, finish):
             for task in tasks if isinstance(tasks, list) else [tasks]:
                 finish(task, "skipped")
+            # Fit follows its deadline commit. Once the final fit or logo returns, the
+            # run's completed state is visible to a separate queue connection.
+            with progress:
+                progress.notify_all()
 
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             worker = pool.submit(refresh_worker.serve, self.jobs, self.state, stop,
-                                 deadlines=partial(refresh_sources.refresh_deadlines, fetch=fetch),
-                                 logos=skip, fits=skip, poll=0.01)
+                                 deadlines=deadlines, logos=skip, fits=skip, poll=0.01)
             try:
                 for round_, day in enumerate(("20", "21"), start=1):
                     deadline = f"2099.12.{day} 마감"
                     targets = [(i, self.task(i)["version"]) for i in ids]
                     run = refresh_queue.enqueue(self.state, targets, "list:recommended:")
-                    until = time.monotonic() + 5
-                    while not (status := refresh_queue.snapshot(self.state, run))["complete"]:
-                        self.assertLess(time.monotonic(), until)
-                        time.sleep(0.01)
+                    with progress:
+                        self.assertTrue(progress.wait_for(
+                            lambda: refresh_queue.snapshot(self.state, run)["complete"], WORKER_TIMEOUT
+                        ), "refresh workers did not finish the run")
+                    status = refresh_queue.snapshot(self.state, run)
                     self.assertEqual(status["counts"]["done"], len(ids))
                     self.assertEqual(len(calls), round_)
                     for post_id in (1, 26, 53):
@@ -112,13 +129,22 @@ class RefreshSourceTests(unittest.TestCase):
                                          f"12.{day} 마감")
             finally:
                 stop.set()
-                worker.result(5)
+                worker.result(WORKER_TIMEOUT)
 
     def test_include_validates_duplicates_and_commits_before_next_response(self):
         self.seed([posting(i) for i in range(1, 102)])
         tasks = [self.task(i) for i in range(1, 102)]
         calls = []
-        second_started, release_second = threading.Event(), threading.Event()
+        second_started, release = threading.Event(), threading.Event()
+        first_committed = threading.Event()
+
+        def finish(task, status, message="", db=None):
+            self.finish(task, status, message, db=db)
+            # The missing fourth ID finishes via its own transaction. Once it returns,
+            # an independent dashboard reader must see all four outcomes.
+            if task["id"] == 4:
+                first_committed.set()
+                self.assertTrue(release.wait(2 * WORKER_TIMEOUT), "test did not finish reading the first results")
 
         def fetch(url, **_):
             ids = list(map(int, parse_qs(urlsplit(url).query)["include"][0].split(",")))
@@ -129,22 +155,20 @@ class RefreshSourceTests(unittest.TestCase):
                 result[2]["title"]["rendered"] = "다른 기업｜엔지니어"
                 return url, json.dumps(result).encode(), "application/json"
             second_started.set()
-            self.assertTrue(release_second.wait(4))
+            self.assertTrue(release.wait(2 * WORKER_TIMEOUT), "test did not release the second response")
             raise TimeoutError()
 
         with ThreadPoolExecutor() as pool:
-            refreshing = pool.submit(self.deadlines, tasks, fetch)
+            refreshing = pool.submit(self.deadlines, tasks, fetch, finish)
             try:
-                self.assertTrue(second_started.wait(3))
-                end = time.monotonic() + 2
-                while 4 not in self.events() and time.monotonic() < end:
-                    time.sleep(0.01)
+                self.assertTrue(second_started.wait(WORKER_TIMEOUT), "second request never started")
+                self.assertTrue(first_committed.wait(WORKER_TIMEOUT), "first response did not commit")
                 events = self.events()
                 self.assertEqual([events[i] for i in range(1, 5)], ["done", "failed", "failed", "failed"])
                 self.assertEqual(dashboard_store.get_job(self.jobs, self.state, 1)["deadline_label"], "상시 채용")
             finally:
-                release_second.set()
-            refreshing.result(3)
+                release.set()
+            refreshing.result(WORKER_TIMEOUT)
         self.assertEqual(sorted(map(len, calls)), [1, 100])
         self.assertEqual(self.events()[101], "failed")
 
